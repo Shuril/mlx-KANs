@@ -1,0 +1,8 @@
+include LICENSE
+include README.md
+include README_RU.md
+include Makefile
+recursive-include include *.h
+recursive-include csrc *.c *.m
+recursive-include src/mlx_kans/metal *.metal
+include src/mlx_kans/py.typed
