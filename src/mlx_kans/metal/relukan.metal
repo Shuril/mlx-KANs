@@ -30,14 +30,13 @@
         int i0 = int(metal::floor(pos));
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
+        float inv_kp1 = 1.0f / float(K_PHASE + 1);
         for (int i = 0; i < i_start; ++i) out[i] = T(0.0f);
         for (int i = i_start; i <= i_end; ++i) {
-            float si = x_min + float(i - K_PHASE) * h;
-            float ei = x_min + float(i + 1) * h;
-            float p1 = ei - xv;
-            float p2 = xv - si;
-            if (p1 > 0.0f && p2 > 0.0f) {
-                float q = 4.0f * (p1 * inv_W) * (p2 * inv_W);
+            float t1 = (float(i + 1) - pos) * inv_kp1;
+            float t2 = 1.0f - t1;
+            if (t1 > 0.0f && t2 > 0.0f) {
+                float q = 4.0f * t1 * t2;
                 out[i] = T(q * q);
             } else {
                 out[i] = T(0.0f);
@@ -78,15 +77,12 @@
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
 
+        float inv_kp1 = 1.0f / float(K_PHASE + 1);
         auto db = dbasis + bd * size_t(K);
         for (int i = i_start; i <= i_end; ++i) {
-            float si = x_min + float(i - K_PHASE) * h;
-            float ei = x_min + float(i + 1) * h;
-            float p1 = ei - xv;
-            float p2 = xv - si;
-            if (p1 > 0.0f && p2 > 0.0f) {
-                float t1 = p1 * inv_W;
-                float t2 = p2 * inv_W;
+            float t1 = (float(i + 1) - pos) * inv_kp1;
+            float t2 = 1.0f - t1;
+            if (t1 > 0.0f && t2 > 0.0f) {
                 float q = 4.0f * t1 * t2;
                 float dR = 8.0f * inv_W * q * (t1 - t2);
                 acc = metal::fma(float(db[i]), dR, acc);
@@ -126,14 +122,13 @@
         int i0 = int(metal::floor(pos));
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
+        float inv_kp1 = 1.0f / float(K_PHASE + 1);
         for (int i = 0; i < i_start; ++i) out[i] = T(0.0f);
         for (int i = i_start; i <= i_end; ++i) {
-            float si = x_min + float(i - K_PHASE) * h;
-            float ei = x_min + float(i + 1) * h;
-            float p1 = ei - xv;
-            float p2 = xv - si;
-            if (p1 > 0.0f && p2 > 0.0f) {
-                float q = 4.0f * (p1 * inv_W) * (p2 * inv_W);
+            float t1 = (float(i + 1) - pos) * inv_kp1;
+            float t2 = 1.0f - t1;
+            if (t1 > 0.0f && t2 > 0.0f) {
+                float q = 4.0f * t1 * t2;
                 out[i] = T(q * q);
             } else {
                 out[i] = T(0.0f);
@@ -174,15 +169,12 @@
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
 
+        float inv_kp1 = 1.0f / float(K_PHASE + 1);
         auto db = dbasis + bd * size_t(K);
         for (int i = i_start; i <= i_end; ++i) {
-            float si = x_min + float(i - K_PHASE) * h;
-            float ei = x_min + float(i + 1) * h;
-            float p1 = ei - xv;
-            float p2 = xv - si;
-            if (p1 > 0.0f && p2 > 0.0f) {
-                float t1 = p1 * inv_W;
-                float t2 = p2 * inv_W;
+            float t1 = (float(i + 1) - pos) * inv_kp1;
+            float t2 = 1.0f - t1;
+            if (t1 > 0.0f && t2 > 0.0f) {
                 float q = 4.0f * t1 * t2;
                 float dR = 8.0f * inv_W * q * (t1 - t2);
                 acc = metal::fma(float(db[i]), dR, acc);
@@ -233,14 +225,13 @@
                 int i0 = int(metal::floor(pos));
                 int i_start = metal::max(0, i0);
                 int i_end = metal::min(K - 1, i0 + K_PHASE);
+                float inv_kp1 = 1.0f / float(K_PHASE + 1);
                 size_t w_d = size_t(d) * size_t(K) * size_t(D_out) + size_t(o0);
                 for (int i = i_start; i <= i_end; ++i) {
-                    float si = x_min + float(i - K_PHASE) * h;
-                    float ei = x_min + float(i + 1) * h;
-                    float p1 = ei - xv;
-                    float p2 = xv - si;
-                    if (p1 > 0.0f && p2 > 0.0f) {
-                        float q = 4.0f * (p1 * inv_W) * (p2 * inv_W);
+                    float t1 = (float(i + 1) - pos) * inv_kp1;
+                    float t2 = 1.0f - t1;
+                    if (t1 > 0.0f && t2 > 0.0f) {
+                        float q = 4.0f * t1 * t2;
                         float r = q * q;
                         acc = metal::fma(float4(r), kan_load_f4(w_relu + w_d + size_t(i) * size_t(D_out)), acc);
                     }
@@ -264,14 +255,13 @@
                 int i0 = int(metal::floor(pos));
                 int i_start = metal::max(0, i0);
                 int i_end = metal::min(K - 1, i0 + K_PHASE);
+                float inv_kp1 = 1.0f / float(K_PHASE + 1);
                 size_t w_d = size_t(d) * size_t(K) * size_t(D_out) + size_t(o0);
                 for (int i = i_start; i <= i_end; ++i) {
-                    float si = x_min + float(i - K_PHASE) * h;
-                    float ei = x_min + float(i + 1) * h;
-                    float p1 = ei - xv;
-                    float p2 = xv - si;
-                    if (p1 > 0.0f && p2 > 0.0f) {
-                        float q = 4.0f * (p1 * inv_W) * (p2 * inv_W);
+                    float t1 = (float(i + 1) - pos) * inv_kp1;
+                    float t2 = 1.0f - t1;
+                    if (t1 > 0.0f && t2 > 0.0f) {
+                        float q = 4.0f * t1 * t2;
                         float r = q * q;
                         size_t row = w_d + size_t(i) * size_t(D_out);
                         acc0 = metal::fma(r, float(w_relu[row]), acc0);
@@ -302,14 +292,13 @@
                 int i0 = int(metal::floor(pos));
                 int i_start = metal::max(0, i0);
                 int i_end = metal::min(K - 1, i0 + K_PHASE);
+                float inv_kp1 = 1.0f / float(K_PHASE + 1);
                 size_t w_d = size_t(d) * size_t(K) * size_t(D_out) + size_t(o0);
                 for (int i = i_start; i <= i_end; ++i) {
-                    float si = x_min + float(i - K_PHASE) * h;
-                    float ei = x_min + float(i + 1) * h;
-                    float p1 = ei - xv;
-                    float p2 = xv - si;
-                    if (p1 > 0.0f && p2 > 0.0f) {
-                        float q = 4.0f * (p1 * inv_W) * (p2 * inv_W);
+                    float t1 = (float(i + 1) - pos) * inv_kp1;
+                    float t2 = 1.0f - t1;
+                    if (t1 > 0.0f && t2 > 0.0f) {
+                        float q = 4.0f * t1 * t2;
                         float r = q * q;
                         size_t row = w_d + size_t(i) * size_t(D_out);
                         if (rem > 0) acc0 = metal::fma(r, float(w_relu[row]), acc0);

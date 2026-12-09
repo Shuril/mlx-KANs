@@ -129,7 +129,7 @@ kernel void mlx_kans_bspline_fwd_direct(
             float saved = 0.0f;
             for (int r = 0; r < j; ++r) {
                 float denom = right[r + 1] + left[j - r];
-                float tmp = (fabs(denom) > 1e-12f) ? (N[r] / denom) : 0.0f;
+                float tmp = (fabs(denom) > 1.17549435e-38f) ? (N[r] / denom) : 0.0f;
                 N[r] = saved + right[r + 1] * tmp;
                 saved = left[j - r] * tmp;
             }
@@ -187,7 +187,9 @@ kernel void mlx_kans_lut_fwd_direct(
         device const float* tbl = lut_o + ulong(d) * ulong(p.lut_size);
         float v0 = tbl[idx];
         float v1 = tbl[idx + 1];
-        acc += fma(frac, v1 - v0, v0);
+        float om_frac = 1.0f - frac;
+        acc = fma(om_frac, v0, acc);
+        acc = fma(frac, v1, acc);
     }
     y[ulong(b) * ulong(p.D_out) + ulong(o)] = acc;
 }

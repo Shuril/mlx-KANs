@@ -4,11 +4,12 @@
 // POLY_TYPE template:
 //   0 = Chebyshev 1st kind T_n(tanh(x))
 //   1 = Chebyshev 2nd kind U_n(tanh(x))
-//   2 = Jacobi P_n^(alpha, beta)(tanh(x)) [covers Legendre (0,0) & Gegenbauer]
+//   2 = Jacobi P_n^(alpha, beta)(tanh(x)) [covers Legendre (0,0)]
 //   3 = Probabilists' Hermite He_n(x)
 //   4 = Physicists' Hermite H_n(x)
 //   5 = Generalized Laguerre L_n^(alpha)(softplus(x))
 //   6 = Bernstein B_{i,deg}(sigmoid(x))
+//   7 = Gegenbauer (Ultraspherical) C_n^(alpha)(tanh(x)), alpha = lambda
 
 // @header
 template <typename T, int POLY_TYPE, int NORMALIZE>
@@ -112,6 +113,25 @@ inline void poly_eval_basis(float xv, float alpha, float beta, int degree, devic
                     p0 = p1;
                     p1 = pn;
                 }
+            }
+        }
+    } else if (POLY_TYPE == 7) {
+        float u = kan_tanh(xv);
+        float p0 = 1.0f;
+        out[0] = T(p0);
+        if (degree >= 1) {
+            float two_lam = 2.0f * alpha;
+            float p1 = two_lam * u;
+            out[1] = T(p1);
+            for (int n = 2; n <= degree; ++n) {
+                float fn = float(n);
+                float inv_n = 1.0f / fn;
+                float c1 = (2.0f * (fn + alpha - 1.0f)) * inv_n;
+                float c2 = (fn + two_lam - 2.0f) * inv_n;
+                float pn = metal::fma(c1 * u, p1, -c2 * p0);
+                out[n] = T(pn);
+                p0 = p1;
+                p1 = pn;
             }
         }
     } else {
@@ -250,6 +270,28 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
             }
             acc *= dz_dx;
         }
+    } else if (POLY_TYPE == 7) {
+        float u = kan_tanh(xv);
+        float du_dx = 1.0f - u * u;
+        float p0 = 1.0f, dp0 = 0.0f;
+        if (degree >= 1) {
+            float two_lam = 2.0f * alpha;
+            float p1 = two_lam * u;
+            float dp1 = two_lam;
+            acc = metal::fma(float(db[1]), dp1, acc);
+            for (int n = 2; n <= degree; ++n) {
+                float fn = float(n);
+                float inv_n = 1.0f / fn;
+                float c1 = (2.0f * (fn + alpha - 1.0f)) * inv_n;
+                float c2 = (fn + two_lam - 2.0f) * inv_n;
+                float pn = metal::fma(c1 * u, p1, -c2 * p0);
+                float dpn = c1 * (p1 + u * dp1) - c2 * dp0;
+                acc = metal::fma(float(db[n]), dpn, acc);
+                p0 = p1; p1 = pn;
+                dp0 = dp1; dp1 = dpn;
+            }
+        }
+        acc *= du_dx;
     } else {
         float u = kan_sigmoid(xv);
         float om = 1.0f - u;
@@ -496,6 +538,24 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
                         ACCUM_POLY4(pn, w_row + size_t(n) * size_t(D_out));
                         p0 = p1; p1 = pn;
                     }
+                }
+            }
+        } else if (POLY_TYPE == 7) {
+            float u = kan_tanh(xv);
+            float p0 = 1.0f;
+            ACCUM_POLY4(p0, w_row);
+            if (degree >= 1) {
+                float two_lam = 2.0f * alpha;
+                float p1 = two_lam * u;
+                ACCUM_POLY4(p1, w_row + size_t(D_out));
+                for (int n = 2; n <= degree; ++n) {
+                    float fn = float(n);
+                    float inv_n = 1.0f / fn;
+                    float c1 = (2.0f * (fn + alpha - 1.0f)) * inv_n;
+                    float c2 = (fn + two_lam - 2.0f) * inv_n;
+                    float pn = metal::fma(c1 * u, p1, -c2 * p0);
+                    ACCUM_POLY4(pn, w_row + size_t(n) * size_t(D_out));
+                    p0 = p1; p1 = pn;
                 }
             }
         } else {
