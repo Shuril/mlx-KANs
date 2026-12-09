@@ -56,6 +56,9 @@ def parse_metal_file(filename: str) -> Tuple[str, Dict[str, str]]:
     return header, kernel_bodies
 
 
+_SUPPORTS_COMPILE_OPTIONS: bool | None = None
+
+
 @lru_cache(maxsize=128)
 def get_metal_kernel(
     filename: str,
@@ -67,18 +70,38 @@ def get_metal_kernel(
     math_mode: str = "fast",
 ):
     """Compile and cache an mx.fast.metal_kernel from our .metal library."""
+    global _SUPPORTS_COMPILE_OPTIONS
     header, bodies = parse_metal_file(filename)
     if kernel_name not in bodies:
         raise KeyError(f"Kernel '{kernel_name}' not found in {filename}. Available: {list(bodies)}")
+    full_name = f"mlx_kans_{kernel_name}"
+    in_list = list(input_names)
+    out_list = list(output_names)
+    body = bodies[kernel_name]
+    if _SUPPORTS_COMPILE_OPTIONS is not False:
+        try:
+            kern = mx.fast.metal_kernel(
+                name=full_name,
+                input_names=in_list,
+                output_names=out_list,
+                source=body,
+                header=header,
+                ensure_row_contiguous=ensure_row_contiguous,
+                atomic_outputs=atomic_outputs,
+                compile_options={"math_mode": math_mode},
+            )
+            _SUPPORTS_COMPILE_OPTIONS = True
+            return kern
+        except TypeError:
+            _SUPPORTS_COMPILE_OPTIONS = False
     return mx.fast.metal_kernel(
-        name=f"mlx_kans_{kernel_name}",
-        input_names=list(input_names),
-        output_names=list(output_names),
-        source=bodies[kernel_name],
+        name=full_name,
+        input_names=in_list,
+        output_names=out_list,
+        source=body,
         header=header,
         ensure_row_contiguous=ensure_row_contiguous,
         atomic_outputs=atomic_outputs,
-        compile_options={"math_mode": math_mode},
     )
 
 

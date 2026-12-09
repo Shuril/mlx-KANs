@@ -23,7 +23,7 @@ inline int bspline_find_span(GridPtr t, int G, int k, float x) {
 }
 
 inline float safe_div(float a, float b) {
-    return (metal::fabs(b) > 1e-12f) ? (a / b) : 0.0f;
+    return (metal::fabs(b) > 1.17549435e-38f) ? (a / b) : 0.0f;
 }
 
 template <int K_DEG, typename GridPtr>

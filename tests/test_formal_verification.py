@@ -417,7 +417,7 @@ class TestDifferentialFloat64Fuzzing:
             lambda di, do: BernsteinKANLayer(di, do, degree=int(rng.integers(1, 8))),
             lambda di, do: FourierKANLayer(di, do, grid_size=int(rng.integers(1, 10))),
             lambda di, do: WavKANLayer(di, do, wavelet=["mexican_hat", "morlet", "dog", "shannon"][int(rng.integers(0, 4))]),
-            lambda di, do: RationalKANLayer(di, do, num_groups=1, m_degree=int(rng.integers(1, 7)), n_degree=int(rng.integers(1, 6))),
+            lambda di, do: RationalKANLayer(di, do, num_groups=1, m_degree=int(rng.integers(1, 7)), n_degree=int(rng.integers(1, 6)), init="identity"),
         ]
         for trial in range(39):
             B = int(rng.choice([1, 2, 3, 7, 17, 65, 131]))

@@ -121,7 +121,7 @@
         }
         S *= xv;
 
-        float4 sgn = metal::select(metal::select(float4(0.0f), float4(-1.0f), S < 0.0f), float4(1.0f), S > 0.0f);
+        float4 sgn = metal::select(float4(1.0f), float4(-1.0f), S < 0.0f);
         float4 inv_Q = 1.0f / (1.0f + metal::fabs(S));
         float4 yv = P * inv_Q;
         float4 res = dyv * ((dP - yv * sgn * dS) * inv_Q);
@@ -155,7 +155,7 @@
             }
             S *= xv;
 
-            float sgn = (S > 0.0f) ? 1.0f : ((S < 0.0f) ? -1.0f : 0.0f);
+            float sgn = (S < 0.0f) ? -1.0f : 1.0f;
             float inv_Q = 1.0f / (1.0f + metal::fabs(S));
             float yv = P * inv_Q;
             dx[idx + size_t(k)] = T(dyv * ((dP - yv * sgn * dS) * inv_Q));
@@ -207,7 +207,7 @@
         }
         S *= xv;
 
-        float sgn = (S > 0.0f) ? 1.0f : ((S < 0.0f) ? -1.0f : 0.0f);
+        float sgn = (S < 0.0f) ? -1.0f : 1.0f;
         float inv_Q = 1.0f / (1.0f + metal::fabs(S));
         float coeff_a = dyv * inv_Q;
         float coeff_b = -coeff_a * (P * inv_Q) * sgn;

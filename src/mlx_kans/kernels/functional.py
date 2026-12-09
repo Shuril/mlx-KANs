@@ -36,7 +36,7 @@ POLY_TYPE_MAP = {
     "cheby2": 1,
     "jacobi": 2,
     "legendre": 2,
-    "gegenbauer": 2,
+    "gegenbauer": 7,
     "hermite_prob": 3,
     "hermite": 3,
     "hermite_phys": 4,
@@ -203,6 +203,8 @@ def _validate_f32_poly_params(poly_id: int, alpha: float, beta: float) -> None:
         raise ValueError(f"Jacobi parameters must satisfy float32 alpha > -1 and beta > -1, got ({alpha}, {beta}).")
     if poly_id == 5 and not (a32 > -1.0):
         raise ValueError(f"Laguerre parameter must satisfy float32 alpha > -1, got {alpha}.")
+    if poly_id == 7 and not (a32 > -0.5):
+        raise ValueError(f"Gegenbauer parameter lam must satisfy float32 lam > -0.5, got {alpha}.")
 
 
 def _flatten_leading(x: mx.array | np.ndarray):

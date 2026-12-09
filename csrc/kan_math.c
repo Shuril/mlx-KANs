@@ -66,7 +66,7 @@ static inline void bspline_nonzero_basis(
         float saved = 0.0f;
         for (int32_t r = 0; r < j; ++r) {
             float denom = right[r + 1] + left[j - r];
-            float temp = (fabsf(denom) > 1e-12f) ? (N[r] / denom) : 0.0f;
+            float temp = (fabsf(denom) > FLT_MIN) ? (N[r] / denom) : 0.0f;
             N[r] = saved + right[r + 1] * temp;
             saved = left[j - r] * temp;
         }
@@ -175,7 +175,7 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
                 use_uniform = 1;
             } else {
                 float end_scale = fmaxf(fabsf(xmin), fabsf(xmax));
-                float min_span = fmaxf(1e-4f, 16.0f * FLT_EPSILON * (float)G * end_scale);
+                float min_span = fmaxf(16.0f * FLT_MIN * (float)G, 16.0f * FLT_EPSILON * (float)G * end_scale);
                 float data_span = col[valid_n - 1] - col[0];
                 if (data_span < min_span) {
                     /* Constant or near-constant data: quantiles are degenerate, use uniform grid */
@@ -218,7 +218,7 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
             float span_scale = fmaxf(fabsf(xmin), fabsf(xmax));
             float min_step = 1e-5f * (xmax - xmin) / (float)G;
             float ulp_step = 8.0f * FLT_EPSILON * span_scale;
-            if (min_step < 1e-6f) min_step = 1e-6f;
+            if (min_step < FLT_MIN) min_step = FLT_MIN;
             if (min_step < ulp_step) min_step = ulp_step;
             for (int32_t g = 1; g <= G; ++g) {
                 float target = interior[g - 1] + min_step;
@@ -237,7 +237,7 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
         double d_hi = (double)interior[G];
         double d_h = (d_hi - d_lo) / (double)G;
         double d_end_scale = fmax(fabs(d_lo), fabs(d_hi));
-        double d_min_h = fmax(1e-6, 8.0 * (double)FLT_EPSILON * d_end_scale);
+        double d_min_h = fmax((double)FLT_MIN, 8.0 * (double)FLT_EPSILON * d_end_scale);
         if (!isfinite(d_h) || d_h < d_min_h) d_h = d_min_h;
 
         double max_lo_h = ((double)FLT_MAX + d_lo) / (double)(k + 1);
@@ -391,7 +391,7 @@ mlx_kans_status_t mlx_kans_fit_bspline_coeffs(
 
     const int32_t K = G_new + k;
     const int32_t grid_stride = G_new + 2 * k + 1;
-    double lam = (ridge_lambda > 0.0f) ? (double)ridge_lambda : 1e-6;
+    double lam = (double)ridge_lambda;
 
     if ((size_t)K > SIZE_MAX / sizeof(double) / (size_t)K ||
         (size_t)K > SIZE_MAX / sizeof(double) / (size_t)D_out) {
@@ -759,7 +759,8 @@ static int fit_outer_affine(
     }
 
     double a = 0.0;
-    if (var_f > 1e-12) {
+    double f_var_tol = 1e-24 * (f_mean * f_mean);
+    if (var_f > f_var_tol && var_f > 1e-300) {
         a = cov_fy / var_f;
     }
     double d = y_mean - a * f_mean;
@@ -767,7 +768,9 @@ static int fit_outer_affine(
         return 0;
     }
 
-    if (y_var > 1e-14 && min_r2 > -1e8) {
+    double y_var_tol = 1e-24 * (y_mean * y_mean);
+    int y_is_const = !(y_var > y_var_tol && y_var > 0.0);
+    if (!y_is_const && min_r2 > -1e8) {
         double r2_est = (a * cov_fy) / y_var;
         if (isfinite(r2_est) && r2_est < min_r2 - 1e-4) {
             return 0;
@@ -780,7 +783,9 @@ static int fit_outer_affine(
         sse += err * err;
     }
     double mse = sse / (double)n;
-    double r2 = (y_var > 1e-14) ? (1.0 - mse / y_var) : ((mse < 1e-12) ? 1.0 : 0.0);
+    double r2 = !y_is_const
+        ? (1.0 - mse / y_var)
+        : ((mse <= y_var_tol + 1e-300) ? 1.0 : 0.0);
     if (!isfinite(r2) || !isfinite(mse)) {
         return 0;
     }
@@ -861,7 +866,7 @@ mlx_kans_status_t mlx_kans_fit_symbolic_1d(
      * (e.g. x in [98, 102] or [-1e-3, 1e-3]) fit all symbolic functions accurately! */
     double x_mid = 0.5 * (x_min + x_max);
     double x_half = 0.5 * (x_max - x_min);
-    int use_norm_x = (isfinite(x_mid) && isfinite(x_half) && x_half > 1e-12);
+    int use_norm_x = (isfinite(x_mid) && isfinite(x_half) && x_half > 0.0 && isfinite(1.0 / x_half));
     double inv_x_half = use_norm_x ? (1.0 / x_half) : 1.0;
 
     double* x_norm = NULL;
@@ -1008,33 +1013,40 @@ mlx_kans_status_t mlx_kans_edge_importance(
     if ((size_t)B > (SIZE_MAX / sizeof(float)) / E) {
         return MLX_KANS_ERR_ALLOC;
     }
-    memset(out_l1, 0, E * sizeof(float));
-    memset(out_l2, 0, E * sizeof(float));
+    const double inv_b = 1.0 / (double)B;
+    double l1_blk[256];
+    double l2_blk[256];
 
-    for (int32_t b = 0; b < B; ++b) {
-        const float* row = y_edges + (size_t)b * E;
-        size_t i = 0;
+    for (size_t e0 = 0; e0 < E; e0 += 256) {
+        size_t en = (e0 + 256 <= E) ? 256 : (E - e0);
+        memset(l1_blk, 0, en * sizeof(double));
+        memset(l2_blk, 0, en * sizeof(double));
+
+        for (int32_t b = 0; b < B; ++b) {
+            const float* row = y_edges + (size_t)b * E + e0;
+            size_t i = 0;
 #if MLX_KANS_USE_NEON
-        for (; i + 4 <= E; i += 4) {
-            float32x4_t v = vld1q_f32(row + i);
-            float32x4_t av = vabsq_f32(v);
-            float32x4_t l1 = vld1q_f32(out_l1 + i);
-            float32x4_t l2 = vld1q_f32(out_l2 + i);
-            vst1q_f32(out_l1 + i, vaddq_f32(l1, av));
-            vst1q_f32(out_l2 + i, vmlaq_f32(l2, v, v));
-        }
+            for (; i + 4 <= en; i += 4) {
+                float32x4_t vf = vld1q_f32(row + i);
+                float64x2_t v0 = vcvt_f64_f32(vget_low_f32(vf));
+                float64x2_t v1 = vcvt_f64_f32(vget_high_f32(vf));
+                vst1q_f64(l1_blk + i, vaddq_f64(vld1q_f64(l1_blk + i), vabsq_f64(v0)));
+                vst1q_f64(l1_blk + i + 2, vaddq_f64(vld1q_f64(l1_blk + i + 2), vabsq_f64(v1)));
+                vst1q_f64(l2_blk + i, vfmaq_f64(vld1q_f64(l2_blk + i), v0, v0));
+                vst1q_f64(l2_blk + i + 2, vfmaq_f64(vld1q_f64(l2_blk + i + 2), v1, v1));
+            }
 #endif
-        for (; i < E; ++i) {
-            float v = row[i];
-            out_l1[i] += fabsf(v);
-            out_l2[i] += v * v;
+            for (; i < en; ++i) {
+                double v = (double)row[i];
+                l1_blk[i] += fabs(v);
+                l2_blk[i] += v * v;
+            }
         }
-    }
 
-    float inv_b = 1.0f / (float)B;
-    for (size_t i = 0; i < E; ++i) {
-        out_l1[i] *= inv_b;
-        out_l2[i] = sqrtf(out_l2[i] * inv_b);
+        for (size_t i = 0; i < en; ++i) {
+            out_l1[e0 + i] = (float)(l1_blk[i] * inv_b);
+            out_l2[e0 + i] = (float)sqrt(l2_blk[i] * inv_b);
+        }
     }
     return MLX_KANS_OK;
 }
@@ -1082,8 +1094,10 @@ mlx_kans_status_t mlx_kans_lut_eval_cpu(
                 if (idx < 0) idx = 0;
                 if (idx > max_idx) idx = max_idx;
                 float frac = u - (float)idx;
+                float om_frac = 1.0f - frac;
                 const float* tbl = lut_o + (size_t)d * lut_size;
-                acc += tbl[idx] + frac * (tbl[idx + 1] - tbl[idx]);
+                acc = fmaf(om_frac, tbl[idx], acc);
+                acc = fmaf(frac, tbl[idx + 1], acc);
             }
             yb[o] = acc;
         }

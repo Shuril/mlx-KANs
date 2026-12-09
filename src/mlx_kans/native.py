@@ -26,7 +26,7 @@ POLY_NAME_TO_ID = {
     "cheby2": 1,
     "jacobi": 2,
     "legendre": 2,
-    "gegenbauer": 2,
+    "gegenbauer": 7,
     "hermite_prob": 3,
     "hermite": 3,
     "hermite_phys": 4,
