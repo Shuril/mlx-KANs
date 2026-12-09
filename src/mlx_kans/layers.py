@@ -213,8 +213,11 @@ class KANLayerBase(nn.Module):
             l1 = mx.mean(abs_p)
             total = total + l1_weight * l1
             if entropy_weight > 0.0:
-                p = abs_p / (mx.sum(abs_p) + 1e-8)
-                ent = -mx.sum(p * mx.log(p + 1e-8))
+                s = mx.sum(abs_p)
+                safe_s = mx.where(s > 0.0, s, mx.array(1.0, dtype=mx.float32))
+                p = mx.where(s > 0.0, abs_p / safe_s, mx.zeros_like(abs_p))
+                safe_p = mx.where(p > 0.0, p, mx.ones_like(p))
+                ent = -mx.sum(mx.where(p > 0.0, p * mx.log(safe_p), mx.zeros_like(p)))
                 total = total + entropy_weight * ent
         return total
 
@@ -731,13 +734,13 @@ class ReLUKANLayer(KANLayerBase):
             return mx.zeros((self.in_features, 0, self.out_features), dtype=out_dt)
         K = self.grid_size + self.k
         lo, hi = self.grid_range
-        h = (hi - lo) / float(self.grid_size)
-        inv_W = 1.0 / ((self.k + 1) * h)
+        inv_h = float(self.grid_size) / (hi - lo)
+        inv_kp1 = 1.0 / float(self.k + 1)
         idx = mx.arange(K, dtype=mx.float32)
-        si = lo + (idx - self.k) * h
-        ei = lo + (idx + 1.0) * h
-        t32 = t.astype(mx.float32)
-        q = 4.0 * (nn.relu(ei[None, :] - t32[:, None]) * inv_W) * (nn.relu(t32[:, None] - si[None, :]) * inv_W)
+        pos = (t.astype(mx.float32) - lo) * inv_h
+        t1 = nn.relu((idx[None, :] + 1.0) - pos[:, None]) * inv_kp1
+        t2 = nn.relu(pos[:, None] - (idx[None, :] - self.k)) * inv_kp1
+        q = 4.0 * t1 * t2
         R = (q * q).astype(out_dt)  # [L, K]
         R_exp = mx.broadcast_to(R[None, :, :], (self.in_features, L, K))
         out = mx.matmul(R_exp, self.w_relu)
@@ -751,13 +754,13 @@ class ReLUKANLayer(KANLayerBase):
         out_dt = _promoted_dtype(x2, self.w_relu, self.w_base)
         K = self.grid_size + self.k
         lo, hi = self.grid_range
-        h = (hi - lo) / float(self.grid_size)
-        inv_W = 1.0 / ((self.k + 1) * h)
+        inv_h = float(self.grid_size) / (hi - lo)
+        inv_kp1 = 1.0 / float(self.k + 1)
         idx = mx.arange(K, dtype=mx.float32)
-        si = lo + (idx - self.k) * h
-        ei = lo + (idx + 1.0) * h
-        x32 = x2.astype(mx.float32)
-        q = 4.0 * (nn.relu(ei[None, None, :] - x32[:, :, None]) * inv_W) * (nn.relu(x32[:, :, None] - si[None, None, :]) * inv_W)
+        pos = (x2.astype(mx.float32) - lo) * inv_h
+        t1 = nn.relu((idx[None, None, :] + 1.0) - pos[:, :, None]) * inv_kp1
+        t2 = nn.relu(pos[:, :, None] - (idx[None, None, :] - self.k)) * inv_kp1
+        q = 4.0 * t1 * t2
         R = (q * q).astype(out_dt)  # [B, D_in, K]
         out = mx.matmul(mx.transpose(R, (1, 0, 2)), self.w_relu)  # [D_in, B, D_out]
         if self.w_base is not None and self.base_activation not in (None, "none"):
@@ -954,7 +957,7 @@ class LegendreKANLayer(_PolyKANBase):
 
 
 class GegenbauerKANLayer(_PolyKANBase):
-    """Gegenbauer (Ultraspherical) Polynomial KAN C_n^(lambda) via Jacobi(lambda-0.5, lambda-0.5)."""
+    """Gegenbauer (Ultraspherical) Polynomial KAN C_n^(lambda)(tanh(x))."""
 
     def __init__(
         self,
@@ -967,10 +970,10 @@ class GegenbauerKANLayer(_PolyKANBase):
         backend: str = "auto",
         dtype: mx.Dtype = mx.float32,
     ):
-        a = float(lam) - 0.5
+        self.lam = float(lam)
         super().__init__(
-            in_features, out_features, degree=degree, poly_type="jacobi",
-            alpha=a, beta=a, base_activation=base_activation,
+            in_features, out_features, degree=degree, poly_type="gegenbauer",
+            alpha=self.lam, beta=0.0, base_activation=base_activation,
             use_bias=use_bias, backend=backend, dtype=dtype,
         )
 
@@ -1292,9 +1295,14 @@ class RationalActivation(nn.Module):
             a0, b0 = _RATIONAL_INITS[init]
             a_arr = mx.array(a0, dtype=dtype)
             b_arr = mx.array(b0, dtype=dtype)
-        else:
+        elif init == "identity":
             a_arr = mx.array([0.0, 1.0] + [0.0] * (m_degree - 1), dtype=dtype)
             b_arr = mx.zeros((n_degree,), dtype=dtype)
+        else:
+            raise ValueError(
+                f"Rational init '{init}' requires (m_degree, n_degree) == (5, 4), "
+                f"got ({m_degree}, {n_degree}). Use init='identity' for custom degrees."
+            )
 
         self.a = mx.array(mx.broadcast_to(a_arr[None, :], (num_groups, m_degree + 1)))
         self.b = mx.array(mx.broadcast_to(b_arr[None, :], (num_groups, n_degree)))

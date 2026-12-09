@@ -179,11 +179,21 @@
             size_t base = size_t(d) * size_t(L) * size_t(D_out) + size_t(o0);
 
             if (INTERP == 0) {
+                float om_t = 1.0f - t;
                 size_t r0 = base + size_t(idx) * size_t(D_out);
                 size_t r1 = r0 + size_t(D_out);
-                if (rem > 0) { float v0 = float(lut[r0]); acc0 += metal::fma(t, float(lut[r1]) - v0, v0); }
-                if (rem > 1) { float v0 = float(lut[r0 + 1]); acc1 += metal::fma(t, float(lut[r1 + 1]) - v0, v0); }
-                if (rem > 2) { float v0 = float(lut[r0 + 2]); acc2 += metal::fma(t, float(lut[r1 + 2]) - v0, v0); }
+                if (rem > 0) {
+                    acc0 = metal::fma(om_t, float(lut[r0]), acc0);
+                    acc0 = metal::fma(t, float(lut[r1]), acc0);
+                }
+                if (rem > 1) {
+                    acc1 = metal::fma(om_t, float(lut[r0 + 1]), acc1);
+                    acc1 = metal::fma(t, float(lut[r1 + 1]), acc1);
+                }
+                if (rem > 2) {
+                    acc2 = metal::fma(om_t, float(lut[r0 + 2]), acc2);
+                    acc2 = metal::fma(t, float(lut[r1 + 2]), acc2);
+                }
             } else {
                 int i0 = metal::max(idx - 1, 0);
                 int i1 = idx;

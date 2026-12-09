@@ -343,7 +343,7 @@ static mlx_kans_status_t add_base_and_bias_amx(
 }
 
 static inline float safe_div_f(float a, float b) {
-    return (fabsf(b) > 1e-12f) ? (a / b) : 0.0f;
+    return (fabsf(b) > FLT_MIN) ? (a / b) : 0.0f;
 }
 
 static inline int32_t find_span_fast(const float* t, int32_t G, int32_t k, float x) {
@@ -1002,7 +1002,7 @@ static void amx_poly_fill_range(
     float herm_s1
 ) {
     size_t count = end - start;
-    if (poly_type == 0 || poly_type == 1 || poly_type == 2) {
+    if (poly_type == 0 || poly_type == 1 || poly_type == 2 || poly_type == 7) {
         float* u_ptr = u_buf + start;
         for (size_t i = 0; i < count; ++i) {
             float v = x[start + i];
@@ -1233,6 +1233,34 @@ static void amx_poly_fill_range(
                 o3[n] = vgetq_lane_f32(vp[n], 3);
             }
         }
+    } else if (poly_type == 7) {
+        float32x4_t v1 = vdupq_n_f32(1.0f);
+        float32x4_t v2lam = vdupq_n_f32(2.0f * alpha);
+        for (; idx + 4 <= end; idx += 4) {
+            float32x4_t vu = vld1q_f32(u_buf + idx);
+            float32x4_t vp0 = v1;
+            float32x4_t vp1 = vmulq_f32(v2lam, vu);
+            float* o0 = basis + idx * (size_t)K;
+            float* o1 = o0 + K;
+            float* o2 = o1 + K;
+            float* o3 = o2 + K;
+            o0[0] = 1.0f; o1[0] = 1.0f; o2[0] = 1.0f; o3[0] = 1.0f;
+            o0[1] = vgetq_lane_f32(vp1, 0);
+            o1[1] = vgetq_lane_f32(vp1, 1);
+            o2[1] = vgetq_lane_f32(vp1, 2);
+            o3[1] = vgetq_lane_f32(vp1, 3);
+            for (int32_t n = 2; n <= degree; ++n) {
+                float32x4_t vc1 = vdupq_n_f32(jac_a2[n]);
+                float32x4_t vc2 = vdupq_n_f32(jac_a3[n]);
+                float32x4_t vpn = vfmsq_f32(vmulq_f32(vmulq_f32(vc1, vu), vp1), vc2, vp0);
+                o0[n] = vgetq_lane_f32(vpn, 0);
+                o1[n] = vgetq_lane_f32(vpn, 1);
+                o2[n] = vgetq_lane_f32(vpn, 2);
+                o3[n] = vgetq_lane_f32(vpn, 3);
+                vp0 = vp1;
+                vp1 = vpn;
+            }
+        }
     }
 #endif
     for (; idx < end; ++idx) {
@@ -1310,6 +1338,18 @@ static void amx_poly_fill_range(
                     p1 = pn;
                 }
             }
+        } else if (poly_type == 7) {
+            float u = u_buf[idx];
+            float p0 = 1.0f;
+            float p1 = (2.0f * alpha) * u;
+            out[0] = p0;
+            out[1] = p1;
+            for (int32_t n = 2; n <= degree; ++n) {
+                float pn = fmaf(jac_a2[n] * u, p1, -jac_a3[n] * p0);
+                out[n] = pn;
+                p0 = p1;
+                p1 = pn;
+            }
         } else {
             float u = u_buf[idx];
             float om = 1.0f - u;
@@ -1371,7 +1411,7 @@ mlx_kans_status_t mlx_kans_amx_poly_forward(
     int32_t base_act
 ) {
     if (!x || !w_poly || !y || B <= 0 || D_in <= 0 || D_out <= 0 ||
-        degree < 1 || degree > 32 || poly_type < 0 || poly_type > 6 ||
+        degree < 1 || degree > 32 || poly_type < 0 || poly_type > 7 ||
         !isfinite(alpha) || !isfinite(beta) || !valid_base_act(base_act)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
@@ -1379,6 +1419,9 @@ mlx_kans_status_t mlx_kans_amx_poly_forward(
         return MLX_KANS_ERR_INVALID_ARG;
     }
     if (poly_type == 5 && alpha <= -1.0f) {
+        return MLX_KANS_ERR_INVALID_ARG;
+    }
+    if (poly_type == 7 && alpha <= -0.5f) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
 
@@ -1397,7 +1440,7 @@ mlx_kans_status_t mlx_kans_amx_poly_forward(
     const size_t n_in = (size_t)B * (size_t)D_in;
 
     float* u_buf = NULL;
-    if (poly_type == 0 || poly_type == 1 || poly_type == 2 || poly_type == 5 || poly_type == 6) {
+    if (poly_type == 0 || poly_type == 1 || poly_type == 2 || poly_type == 5 || poly_type == 6 || poly_type == 7) {
         u_buf = get_act_scratch(n_in);
         if (!u_buf) return MLX_KANS_ERR_ALLOC;
     }
@@ -1425,6 +1468,13 @@ mlx_kans_status_t mlx_kans_amx_poly_forward(
             float fn = (float)n;
             herm_a1[n] = sqrtf(mul_f / fn);
             herm_a2[n] = sqrtf((fn - 1.0f) / fn);
+        }
+    } else if (poly_type == 7) {
+        double dlam = (double)alpha;
+        for (int32_t n = 2; n <= degree; ++n) {
+            double fn = (double)n;
+            jac_a2[n] = (float)((2.0 * (fn + dlam - 1.0)) / fn);
+            jac_a3[n] = (float)((fn + 2.0 * dlam - 2.0) / fn);
         }
     }
 
