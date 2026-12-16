@@ -70,7 +70,7 @@ def test_all_kan_variants_train_and_converge(variant):
     assert np.isfinite(final_loss), f"{variant} produced non-finite loss"
     assert final_loss < init_loss * 0.25, f"{variant} did not converge: {init_loss:.4f} -> {final_loss:.4f}"
 
-    # Verify compile_for_inference works for EVERY variant!
+    # Verify compile_for_inference works for every variant
     compiled = model.compile_for_inference(lut_size=256, x_range=(-3.0, 3.0), interp="linear")
     y_orig = model(x)
     y_comp = compiled(x)

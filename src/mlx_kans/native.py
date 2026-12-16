@@ -326,10 +326,12 @@ def amx_bspline_forward(
     wb_np = _fast_f32_np(w_base) if w_base is not None else None
     b_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
     if G < 1 or k < 1 or k > 15:
         raise ValueError(f"G must be >= 1 and k in [1, 15], got G={G}, k={k}.")
-    if ws_np.ndim != 3 or ws_np.shape[0] != D_in or ws_np.shape[1] != G + k:
-        raise ValueError(f"w_spl shape {ws_np.shape} expected ({D_in}, {G + k}, D_out).")
+    if ws_np.ndim != 3 or ws_np.shape[0] != D_in or ws_np.shape[1] != G + k or ws_np.shape[2] < 1:
+        raise ValueError(f"w_spl shape {ws_np.shape} expected ({D_in}, {G + k}, D_out>=1).")
     D_out = ws_np.shape[2]
     if g_np.shape != (D_in, G + 2 * k + 1):
         raise ValueError(f"grid shape {g_np.shape} expected ({D_in}, {G + 2 * k + 1}).")
@@ -369,6 +371,8 @@ def amx_rbf_forward(
     wb_np = _fast_f32_np(w_base) if w_base is not None else None
     b_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
     if wr_np.ndim != 3 or wr_np.shape[0] != D_in:
         raise ValueError(f"w_rbf shape {wr_np.shape} incompatible with input dim {D_in}.")
     G = wr_np.shape[1]
@@ -413,6 +417,8 @@ def amx_relukan_forward(
     wb_np = _fast_f32_np(w_base) if w_base is not None else None
     b_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
     if G < 1 or k < 1:
         raise ValueError(f"G and k must be >= 1, got G={G}, k={k}.")
     if not (math.isfinite(float(x_min)) and math.isfinite(float(x_max)) and float(x_max) > float(x_min)):
@@ -430,8 +436,8 @@ def amx_relukan_forward(
         and math.isfinite(inv_w32) and inv_w32 > 0.0
     ):
         raise ValueError(f"ReLU-KAN grid range ({x_min}, {x_max}) with G={G}, k={k} is not representable in float32.")
-    if wr_np.ndim != 3 or wr_np.shape[0] != D_in or wr_np.shape[1] != G + k:
-        raise ValueError(f"w_relu shape {wr_np.shape} expected ({D_in}, {G + k}, D_out).")
+    if wr_np.ndim != 3 or wr_np.shape[0] != D_in or wr_np.shape[1] != G + k or wr_np.shape[2] < 1:
+        raise ValueError(f"w_relu shape {wr_np.shape} expected ({D_in}, {G + k}, D_out>=1).")
     D_out = wr_np.shape[2]
     if wb_np is not None and wb_np.shape != (D_in, D_out):
         raise ValueError(f"w_base shape {wb_np.shape} expected ({D_in}, {D_out}).")
@@ -468,7 +474,9 @@ def amx_poly_forward(
     wb_np = _fast_f32_np(w_base) if w_base is not None else None
     b_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
-    if wp_np.ndim != 3 or wp_np.shape[0] != D_in or wp_np.shape[1] < 2:
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
+    if wp_np.ndim != 3 or wp_np.shape[0] != D_in or wp_np.shape[1] < 2 or wp_np.shape[2] < 1:
         raise ValueError(f"w_poly shape {wp_np.shape} incompatible with input dim {D_in}.")
     degree = wp_np.shape[1] - 1
     if degree < 1 or degree > 32:
@@ -490,6 +498,8 @@ def amx_poly_forward(
         raise ValueError(f"Jacobi parameters must satisfy float32 alpha > -1 and beta > -1, got ({alpha}, {beta}).")
     if pt_id == 5 and not (a32 > -1.0):
         raise ValueError(f"Laguerre parameter must satisfy float32 alpha > -1, got {alpha}.")
+    if pt_id == 7 and not (a32 > -0.5):
+        raise ValueError(f"Gegenbauer parameter lam must satisfy float32 lam > -0.5, got {alpha}.")
     act_id = _act_id(base_act) if wb_np is not None else 0
     if B == 0:
         y = np.empty((0, D_out), dtype=np.float32)
@@ -516,8 +526,10 @@ def amx_fourier_forward(
     wb_np = _fast_f32_np(w_base) if w_base is not None else None
     b_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
-    if wf_np.ndim != 3 or wf_np.shape[0] != D_in or wf_np.shape[1] < 2 or (wf_np.shape[1] % 2) != 0:
-        raise ValueError(f"w_fourier shape {wf_np.shape} expected ({D_in}, 2*G, D_out).")
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
+    if wf_np.ndim != 3 or wf_np.shape[0] != D_in or wf_np.shape[1] < 2 or (wf_np.shape[1] % 2) != 0 or wf_np.shape[2] < 1:
+        raise ValueError(f"w_fourier shape {wf_np.shape} expected ({D_in}, 2*G, D_out>=1).")
     G = wf_np.shape[1] // 2
     D_out = wf_np.shape[2]
     if wb_np is not None and wb_np.shape != (D_in, D_out):
@@ -550,7 +562,9 @@ def amx_rational_forward(
     w_np = _fast_f32_np(weight)
     bi_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
-    if w_np.ndim != 2 or w_np.shape[0] != D_in:
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
+    if w_np.ndim != 2 or w_np.shape[0] != D_in or w_np.shape[1] < 1:
         raise ValueError(f"weight shape {w_np.shape} incompatible with input dim {D_in}.")
     if a_np.ndim != 2 or b_np.ndim != 2 or a_np.shape[0] != b_np.shape[0]:
         raise ValueError(f"a ({a_np.shape}) and b ({b_np.shape}) must be 2D with matching num_groups.")
@@ -590,8 +604,10 @@ def amx_lut_forward(
     lut_np = _fast_f32_np(lut)
     b_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
-    if lut_np.ndim != 3 or lut_np.shape[0] != D_in or lut_np.shape[1] < 2:
-        raise ValueError(f"lut shape {lut_np.shape} expected ({D_in}, L>=2, D_out).")
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
+    if lut_np.ndim != 3 or lut_np.shape[0] != D_in or lut_np.shape[1] < 2 or lut_np.shape[2] < 1:
+        raise ValueError(f"lut shape {lut_np.shape} expected ({D_in}, L>=2, D_out>=1).")
     if not (math.isfinite(float(x_min)) and math.isfinite(float(x_max)) and float(x_max) > float(x_min)):
         raise ValueError(f"x_min ({x_min}) and x_max ({x_max}) must be finite with x_max > x_min.")
     lut_size = lut_np.shape[1]
@@ -645,7 +661,9 @@ def amx_wav_forward(
     wb_np = _fast_f32_np(w_base) if w_base is not None else None
     b_np = _fast_f32_np(bias) if bias is not None else None
     B, D_in = x_np.shape
-    if ww_np.ndim != 2 or ww_np.shape[0] != D_in:
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
+    if ww_np.ndim != 2 or ww_np.shape[0] != D_in or ww_np.shape[1] < 1:
         raise ValueError(f"w_wav shape {ww_np.shape} incompatible with input dim {D_in}.")
     D_out = ww_np.shape[1]
     if mu_np.shape != (D_in, D_out) or sc_np.shape != (D_in, D_out):

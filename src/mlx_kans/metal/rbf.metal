@@ -28,6 +28,32 @@ inline float rbf_dphi_du(float u, float phi) {
     }
 }
 
+template <int MODE>
+inline float4 rbf_phi4(float4 u) {
+    if (MODE == 0) {
+        float4 u2 = metal::select(metal::min(u * u, float4(88.0f)), u, metal::isnan(u));
+        return metal::exp(-u2);
+    } else {
+        float4 uc = metal::clamp(u, float4(-20.0f), float4(20.0f));
+        float4 th = metal::select(metal::tanh(uc), u, metal::isnan(u));
+        return float4(1.0f) - th * th;
+    }
+}
+
+template <int MODE>
+inline float4 rbf_dphi_du4(float4 u) {
+    if (MODE == 0) {
+        float4 u2 = metal::select(metal::min(u * u, float4(88.0f)), u, metal::isnan(u));
+        float4 phi = metal::exp(-u2);
+        return metal::select(-2.0f * u * phi, float4(0.0f), metal::fabs(u) > 10.0f);
+    } else {
+        float4 uc = metal::clamp(u, float4(-20.0f), float4(20.0f));
+        float4 th = metal::select(metal::tanh(uc), u, metal::isnan(u));
+        float4 phi = float4(1.0f) - th * th;
+        return -2.0f * th * phi;
+    }
+}
+
 // @kernel: rbf_fwd_fused
 // Vec4 4-output-per-thread zero-materialization fused forward for FastKAN / FasterKAN (RSWAF)
 // Inputs: x [B, D_in], centers [C_len], inv_scale [C_len], w_rbf [D_in, G, D_out], w_base [D_in, D_out], bias [D_out]
@@ -125,7 +151,7 @@ inline float rbf_dphi_du(float u, float phi) {
 }
 
 // @kernel: rbf_basis_fwd
-// Evaluates RBF/RSWAF basis [B, D_in, G] with 1 thread per (d, b) and zero integer division!
+// Evaluates RBF/RSWAF basis [B, D_in, G] with 1 thread per (d, b) and no integer division.
 // Inputs: x [B, D_in], centers [C_len], inv_scale [C_len]
 // Outputs: basis [B, D_in, G]
 // Grid: (D_in, B, 1)
@@ -143,14 +169,23 @@ inline float rbf_dphi_du(float u, float phi) {
     float xv = float(x[bd]);
     size_t c_off = PER_IN ? (size_t(d) * size_t(G)) : 0;
     device T* out = basis + bd * size_t(G);
-    for (int g = 0; g < G; ++g) {
-        float u = (xv - float(centers[c_off + size_t(g)])) * float(inv_scale[c_off + size_t(g)]);
-        out[g] = T(rbf_phi<MODE>(u));
+    if ((G & 3) == 0) {
+        float4 vxv = float4(xv);
+        for (int g = 0; g < G; g += 4) {
+            float4 c = kan_load_f4(centers + c_off + size_t(g));
+            float4 s = kan_load_f4(inv_scale + c_off + size_t(g));
+            kan_store_f4(out + g, rbf_phi4<MODE>((vxv - c) * s));
+        }
+    } else {
+        for (int g = 0; g < G; ++g) {
+            float u = (xv - float(centers[c_off + size_t(g)])) * float(inv_scale[c_off + size_t(g)]);
+            out[g] = T(rbf_phi<MODE>(u));
+        }
     }
 }
 
 // @kernel: rbf_basis_act_fwd
-// Fused RBF/RSWAF basis [B, D_in, G] + base activation act_x [B, D_in] with 1 thread per (d, b)!
+// Fused RBF/RSWAF basis [B, D_in, G] + base activation act_x [B, D_in] with 1 thread per (d, b).
 // Inputs: x [B, D_in], centers [C_len], inv_scale [C_len]
 // Outputs: basis [B, D_in, G], act_x [B, D_in]
 // Grid: (D_in, B, 1)
@@ -169,9 +204,18 @@ inline float rbf_dphi_du(float u, float phi) {
     act_x[bd] = T(kan_base_act<ACT>(xv));
     size_t c_off = PER_IN ? (size_t(d) * size_t(G)) : 0;
     device T* out = basis + bd * size_t(G);
-    for (int g = 0; g < G; ++g) {
-        float u = (xv - float(centers[c_off + size_t(g)])) * float(inv_scale[c_off + size_t(g)]);
-        out[g] = T(rbf_phi<MODE>(u));
+    if ((G & 3) == 0) {
+        float4 vxv = float4(xv);
+        for (int g = 0; g < G; g += 4) {
+            float4 c = kan_load_f4(centers + c_off + size_t(g));
+            float4 s = kan_load_f4(inv_scale + c_off + size_t(g));
+            kan_store_f4(out + g, rbf_phi4<MODE>((vxv - c) * s));
+        }
+    } else {
+        for (int g = 0; g < G; ++g) {
+            float u = (xv - float(centers[c_off + size_t(g)])) * float(inv_scale[c_off + size_t(g)]);
+            out[g] = T(rbf_phi<MODE>(u));
+        }
     }
 }
 
@@ -196,12 +240,25 @@ inline float rbf_dphi_du(float u, float phi) {
     auto db = dbasis + bd * size_t(G);
 
     float acc = float(dact_x[bd]) * kan_base_act_deriv<ACT>(xv);
-    for (int g = 0; g < G; ++g) {
-        float isc = float(inv_scale[c_off + size_t(g)]);
-        float u = (xv - float(centers[c_off + size_t(g)])) * isc;
-        float phi = rbf_phi<MODE>(u);
-        float dphi_dx = rbf_dphi_du<MODE>(u, phi) * isc;
-        acc = metal::fma(float(db[g]), dphi_dx, acc);
+    if ((G & 3) == 0) {
+        float4 vxv = float4(xv);
+        float4 vacc = float4(0.0f);
+        for (int g = 0; g < G; g += 4) {
+            float4 c = kan_load_f4(centers + c_off + size_t(g));
+            float4 s = kan_load_f4(inv_scale + c_off + size_t(g));
+            float4 dbv = kan_load_f4(db + g);
+            float4 dphi_dx = rbf_dphi_du4<MODE>((vxv - c) * s) * s;
+            vacc = metal::fma(dbv, dphi_dx, vacc);
+        }
+        acc += (vacc.x + vacc.y) + (vacc.z + vacc.w);
+    } else {
+        for (int g = 0; g < G; ++g) {
+            float isc = float(inv_scale[c_off + size_t(g)]);
+            float u = (xv - float(centers[c_off + size_t(g)])) * isc;
+            float phi = rbf_phi<MODE>(u);
+            float dphi_dx = rbf_dphi_du<MODE>(u, phi) * isc;
+            acc = metal::fma(float(db[g]), dphi_dx, acc);
+        }
     }
     dx[bd] = T(acc);
 }
@@ -227,12 +284,25 @@ inline float rbf_dphi_du(float u, float phi) {
     auto db = dbasis + bd * size_t(G);
 
     float acc = 0.0f;
-    for (int g = 0; g < G; ++g) {
-        float isc = float(inv_scale[c_off + size_t(g)]);
-        float u = (xv - float(centers[c_off + size_t(g)])) * isc;
-        float phi = rbf_phi<MODE>(u);
-        float dphi_dx = rbf_dphi_du<MODE>(u, phi) * isc;
-        acc = metal::fma(float(db[g]), dphi_dx, acc);
+    if ((G & 3) == 0) {
+        float4 vxv = float4(xv);
+        float4 vacc = float4(0.0f);
+        for (int g = 0; g < G; g += 4) {
+            float4 c = kan_load_f4(centers + c_off + size_t(g));
+            float4 s = kan_load_f4(inv_scale + c_off + size_t(g));
+            float4 dbv = kan_load_f4(db + g);
+            float4 dphi_dx = rbf_dphi_du4<MODE>((vxv - c) * s) * s;
+            vacc = metal::fma(dbv, dphi_dx, vacc);
+        }
+        acc = (vacc.x + vacc.y) + (vacc.z + vacc.w);
+    } else {
+        for (int g = 0; g < G; ++g) {
+            float isc = float(inv_scale[c_off + size_t(g)]);
+            float u = (xv - float(centers[c_off + size_t(g)])) * isc;
+            float phi = rbf_phi<MODE>(u);
+            float dphi_dx = rbf_dphi_du<MODE>(u, phi) * isc;
+            acc = metal::fma(float(db[g]), dphi_dx, acc);
+        }
     }
     dx[bd] = T(acc);
 }

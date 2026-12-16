@@ -18,9 +18,7 @@ from mlx_kans import (
 from mlx_kans.kernels import _loader
 
 
-# ---------------------------------------------------------------------------
 # 1. MLX < 0.32 compatibility: fallback when compile_options is unsupported
-# ---------------------------------------------------------------------------
 def test_metal_kernel_loader_compile_options_fallback(monkeypatch):
     orig_mk = mx.fast.metal_kernel
     calls = []
@@ -53,9 +51,7 @@ def test_metal_kernel_loader_compile_options_fallback(monkeypatch):
         monkeypatch.setattr(_loader, "_SUPPORTS_COMPILE_OPTIONS", None)
 
 
-# ---------------------------------------------------------------------------
 # 2. Symbolic regression R^2 scale invariance and constant-target handling
-# ---------------------------------------------------------------------------
 def _eval_symbolic_fit(fit: dict, x: np.ndarray) -> np.ndarray:
     xd = x.astype(np.float64)
     u = fit["b"] * xd + fit["c"]
@@ -103,9 +99,7 @@ def test_symbolic_fit_narrow_x_domain():
     assert fit["r2"] > 0.999
 
 
-# ---------------------------------------------------------------------------
 # 3. Gegenbauer basis matches scipy.special.eval_gegenbauer across backends
-# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("lam", [0.5, 1.0, 2.5])
 def test_gegenbauer_matches_scipy_amx_metal_lut_and_grad(lam):
     deg = 6
@@ -154,9 +148,7 @@ def test_gegenbauer_lam_1_degree_1_exact():
     np.testing.assert_allclose(val, [[1.0]], rtol=1e-6, atol=1e-6)
 
 
-# ---------------------------------------------------------------------------
 # 4. RationalActivation init validation and non-zero db gradient on GPU
-# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("init", ["gelu", "relu", "silu", "swish"])
 def test_rational_non_default_degrees_reject_preset_init(init):
     with pytest.raises(ValueError, match="requires \\(m_degree, n_degree\\) == \\(5, 4\\)"):
@@ -202,9 +194,7 @@ def test_rational_identity_init_trains_denominator_on_gpu(degrees):
     assert float(loss.item()) < float(loss0.item())
 
 
-# ---------------------------------------------------------------------------
 # 5. edge_importance accuracy at extreme scales (NEON + scalar tail + tiling)
-# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("val", [0.0, 1e-25, 1e20, 1e38, -3.5])
 @pytest.mark.parametrize("shape", [(4, 1, 5), (8, 12, 25)])
 def test_edge_importance_no_underflow_or_overflow(val, shape):
@@ -215,9 +205,7 @@ def test_edge_importance_no_underflow_or_overflow(val, shape):
     np.testing.assert_allclose(rms, expected, rtol=1e-6, atol=0.0)
 
 
-# ---------------------------------------------------------------------------
 # 6. LUT interpolation does not overflow on extreme values [-3e38, 3e38]
-# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("pair", [(-3e38, 3e38), (3e38, -3e38)])
 def test_lut_extreme_values_cpu_metal_and_baked(pair):
     v0, v1 = pair
@@ -245,9 +233,7 @@ def test_lut_extreme_values_cpu_metal_and_baked(pair):
                     np.testing.assert_allclose(out[:, c], expected, rtol=1e-6)
 
 
-# ---------------------------------------------------------------------------
 # 7. B-spline scale invariance on narrow grids and repeated knots
-# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("scale", [1.0, 1e-13, 1e-30])
 def test_bspline_narrow_grid_partition_of_unity_and_deriv(scale):
     m_amx = KANLinear(
@@ -292,9 +278,7 @@ def test_bspline_repeated_knots_do_not_produce_nan():
     np.testing.assert_allclose(np.sum(basis, axis=-1), 1.0, rtol=1e-5, atol=1e-5)
 
 
-# ---------------------------------------------------------------------------
 # 8. fit_bspline_coeffs honors ridge_lambda=0.0 on full-rank problems
-# ---------------------------------------------------------------------------
 def test_fit_bspline_coeffs_zero_ridge_exact_and_singular_backoff():
     x = np.array([[0.0], [0.001]], dtype=np.float32)
     grid = np.array([[-1.0, 0.0, 1.0, 2.0]], dtype=np.float32)

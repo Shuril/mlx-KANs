@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -37,6 +37,12 @@ class BakedKAN(nn.Module):
             raise ValueError(
                 f"BakedKAN norms length ({len(self.norms)}) must match layers length ({len(self.layers)})."
             )
+        for i in range(len(self.layers) - 1):
+            if self.layers[i].out_features != self.layers[i + 1].in_features:
+                raise ValueError(
+                    f"BakedKAN layer {i} out_features ({self.layers[i].out_features}) != "
+                    f"layer {i + 1} in_features ({self.layers[i + 1].in_features})."
+                )
         self.residual = bool(residual)
         self.freeze(recurse=True)
 
@@ -44,6 +50,8 @@ class BakedKAN(nn.Module):
         if isinstance(x, np.ndarray) and all(getattr(layer, "backend", None) == "amx" for layer in self.layers):
             return self.forward_amx(x)
         cur: mx.array = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
+        if not mx.issubdtype(cur.dtype, mx.floating):
+            cur = cur.astype(mx.float32)
         for i, layer in enumerate(self.layers):
             norm = self.norms[i]
             h = norm(cur) if norm is not None else cur
@@ -139,6 +147,8 @@ class KAN(nn.Module):
         if was_np and all_amx and (self.drop is None or not self.training):
             return self.forward_amx(x)
         cur: mx.array = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
+        if not mx.issubdtype(cur.dtype, mx.floating):
+            cur = cur.astype(mx.float32)
         for i, layer in enumerate(self.layers):
             norm = self.norms[i]
             h = norm(cur) if norm is not None else cur
@@ -169,6 +179,8 @@ class KAN(nn.Module):
     ) -> None:
         """Propagate x through the network and adaptively update all BSplineKANLayer grids."""
         h = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
+        if not mx.issubdtype(h.dtype, mx.floating):
+            h = h.astype(mx.float32)
         for i, layer in enumerate(self.layers):
             norm = self.norms[i]
             inp = norm(h) if norm is not None else h
@@ -187,6 +199,8 @@ class KAN(nn.Module):
     ) -> None:
         """Coarse-to-fine grid refinement across all BSplineKANLayer layers."""
         h = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
+        if h is not None and not mx.issubdtype(h.dtype, mx.floating):
+            h = h.astype(mx.float32)
         for i, layer in enumerate(self.layers):
             inp = None
             if h is not None:
@@ -325,6 +339,18 @@ class KAN(nn.Module):
             )
         cloned_norms = [_clone_norm(n, dtype=dtype) for n in self.norms]
         return BakedKAN(baked_layers, cloned_norms, residual=self.residual)
+
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        """Cast model parameters to `dtype`, preserving float32 spline knot grids."""
+        saved_grids = [
+            (layer, layer.grid)
+            for layer in self.layers
+            if isinstance(layer, BSplineKANLayer)
+        ]
+        super().set_dtype(dtype, predicate=predicate)
+        for layer, orig_grid in saved_grids:
+            layer.grid = orig_grid
+            layer.freeze(keys=["grid"], recurse=False)
 
 
 DeepKAN = KAN

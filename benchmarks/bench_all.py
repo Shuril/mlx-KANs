@@ -1,4 +1,4 @@
-"""Comprehensive Apple Silicon (MLX + Metal) benchmark comparing mlx_kans vs naive MLX."""
+"""Apple Silicon (MLX + Metal) benchmark comparing mlx_kans against naive MLX."""
 
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ def bench(fn, warmup=10, iters=50):
 
 def naive_bspline_fwd(x, grid, w_spl, w_base, bias, k=3):
     # grid: [Din, G+2k+1], x: [B, Din]
-    G = grid.shape[1] - 2 * k - 1
     x3 = x[:, :, None]
     g = grid[None, :, :]
     bases = ((x3 >= g[:, :, :-1]) & (x3 < g[:, :, 1:])).astype(x.dtype)

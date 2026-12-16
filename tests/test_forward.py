@@ -62,7 +62,7 @@ def test_bspline_forward_exact(k, backend, shape):
     G = 6
     K = G + k
     x_np = rng.uniform(-1.3, 1.3, size=(B, Din)).astype(np.float32)
-    # Non-uniform per-input knots!
+    # Non-uniform per-input knots
     grid_np = np.zeros((Din, G + 2 * k + 1), dtype=np.float32)
     for d in range(Din):
         interior = np.sort(rng.uniform(-1.0, 1.0, size=(G + 1,))).astype(np.float32)

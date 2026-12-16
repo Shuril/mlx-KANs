@@ -1,0 +1,203 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{listings}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{gray!40},
+  backgroundcolor=\color{gray!5}
+}
+
+\title{\textbf{mlx-KANs: A Metal- and Accelerate-Backed Library for Kolmogorov--Arnold Networks on Apple Silicon}}
+
+\author{
+  Alexander Alferov \\
+  \small Independent Researcher, Saint Petersburg, Russia \\
+  \small ORCID: \texttt{0009-0007-5597-8304} \quad|\quad \texttt{https://github.com/Shuril/mlx-KANs}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Kolmogorov--Arnold Networks (KANs) replace fixed node activations with learnable univariate functions on graph edges, improving parameter efficiency and symbolic interpretability on scientific approximation tasks. Existing open-source KAN libraries target PyTorch and NVIDIA CUDA, leaving Apple Silicon users with either slow PyTorch MPS fallbacks or single-family array ports in MLX. We present \texttt{mlx-KANs}, an open-source library written specifically for Apple Silicon. It combines MLX, ten custom Metal Shading Language (MSL) compute kernels with analytical vector--Jacobian products (VJPs), and a native C99/Objective-C extension backed by ARM64 NEON and Apple Accelerate (AMX). The library implements over twelve KAN basis families, composite blocks (\texttt{KANConv1d/2d}, \texttt{KATBlock}, \texttt{KANGRU}, \texttt{MultKAN}), double-precision Cholesky grid extension, symbolic regression over 16 elementary functions, and $O(1)$ lookup-table compilation (\texttt{BakedLUT}). On an Apple M1, \texttt{mlx-KANs} runs \texttt{BSplineKAN} 4.34$\times$ faster than PyTorch MPS (\texttt{efficient-kan}) on forward passes and 2.93$\times$ faster on forward+backward passes. Kernel fusion in \texttt{WavKAN} cuts forward+backward latency by 20.8$\times$ and peak memory by 92.9$\times$ (from 450.6\,MB to 4.9\,MB). On small batches ($B \le 128$), the CPU/AMX backend outperforms Metal GPU by 2.24$\times$ to 15.85$\times$ by avoiding command-buffer dispatch overhead. On three Feynman and scientific approximation benchmarks, \texttt{BSplineKAN} with adaptive grid extension reaches 2.0$\times$--3.4$\times$ lower test RMSE than an MLP with roughly 3$\times$ fewer parameters in comparable wall-clock time.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Kolmogorov--Arnold Networks (KANs)~\cite{liu2024kan,liu2024kan2} instantiate the Kolmogorov--Arnold representation theorem~\cite{kolmogorov1957representation,arnold1957functions} by placing learnable univariate functions on edges and summing incoming signals at nodes. Following the original B-spline formulation, subsequent work introduced radial basis functions (\texttt{FastKAN})~\cite{li2024fastkan}, reflectional switch activations (\texttt{FasterKAN})~\cite{delis2024fasterkan}, quadratic ReLU splines (\texttt{ReLU-KAN})~\cite{qiu2024relukan}, orthogonal polynomials (\texttt{ChebyKAN}, \texttt{fKAN})~\cite{sidharth2024chebykan,aghaei2024fkan}, Fourier harmonics~\cite{xu2024fourierkan}, wavelets (\texttt{Wav-KAN})~\cite{bozorgasl2024wavkan}, convolutional layers~\cite{bodner2024convkan}, and rational Kolmogorov--Arnold Transformers (\texttt{KAT})~\cite{yang2025kat}.
+
+From a systems standpoint, KAN layers are harder to optimize than standard multilayer perceptrons (MLPs). While an MLP reduces to dense matrix multiplication (GEMM), evaluating B-splines, wavelets, or rational functions across every edge $(i, j)$ in high-level array frameworks materializes large 3D intermediate tensors of shape $(B, D_{\text{out}}, D_{\text{in}})$ or $(B, D_{\text{in}}, G + k)$. On Apple Silicon Macs, this overhead is compounded by software tooling: PyTorch implementations such as \texttt{pykan}~\cite{liu2024kan}, \texttt{efficient-kan}~\cite{blealtan2024efficientkan}, and \texttt{KANLib}~\cite{hoever2024kanlib} rely on PyTorch's Metal Performance Shaders (MPS) backend, which performs poorly on recursive Cox--de Boor loops. In our measurements on an Apple M1, PyTorch MPS is slower than PyTorch CPU on a $256\times 256$ B-spline layer (4.45\,ms vs.\ 3.53\,ms forward). Meanwhile, existing MLX ports such as \texttt{mlx-kan}~\cite{guelmez2024mlxkan} express only basic B-spline layers through high-level MLX array operations without custom Metal kernels, native CPU dispatch, or lookup-table compilation.
+
+We introduce \texttt{mlx-KANs}, an MIT-licensed library designed around Apple Silicon's unified memory architecture and the MLX array framework~\cite{hannun2023mlx}. Our main contributions are:
+\begin{itemize}
+  \item \textbf{Fused Metal kernels with analytical VJPs:} Ten MSL shader files covering 12+ KAN basis families, convolutional \texttt{im2col}/\texttt{col2im}, and rational Pad\'e layers, registered with MLX via \texttt{@mx.custom\_function} so forward and backward passes avoid large intermediate allocations.
+  \item \textbf{Dual-path execution across GPU and CPU/AMX:} A C99/Objective-C extension (\texttt{csrc/}) that pairs ARM64 NEON basis evaluation with Apple Accelerate BLAS (AMX) for low-latency inference on small batches, plus double-precision Cholesky grid extension and symbolic edge fitting.
+  \item \textbf{Lookup-table compilation (\texttt{BakedLUT}):} Discretization of any trained additive KAN layer into $O(1)$ linear or Catmull--Rom cubic lookup tables in \texttt{fp32} or \texttt{fp16}.
+  \item \textbf{Empirical evaluation and ablations:} Reproducible benchmarks on Apple M1 comparing against PyTorch MPS/CPU, naive MLX, and MLPs, including kernel-fusion memory savings, CPU/AMX crossover curves, LUT accuracy--latency trade-offs, and scientific function approximation on Feynman equations~\cite{udrescu2020feynman}.
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+Table~\ref{tab:analogs} summarizes open-source KAN libraries relevant to Apple Silicon. The reference implementation \texttt{pykan}~\cite{liu2024kan} provides grid extension and symbolic fitting in PyTorch, but allocates large intermediate tensors and runs slowly even on CUDA GPUs. \texttt{efficient-kan}~\cite{blealtan2024efficientkan} reformulates B-spline evaluation as a batched matrix multiplication, reducing memory usage in PyTorch, while \texttt{fast-kan}~\cite{li2024fastkan} and \texttt{faster-kan}~\cite{delis2024fasterkan} swap B-splines for Gaussian RBF and $\operatorname{sech}^2$ bases. \texttt{KANLib}~\cite{hoever2024kanlib} unifies B-spline and RBF layers in a modular PyTorch package. On Apple Silicon, \texttt{mlx-kan}~\cite{guelmez2024mlxkan} ports B-spline layers to MLX~\cite{hannun2023mlx}, but relies solely on composed MLX primitives and omits custom GPU kernels, other basis families, CPU/AMX dispatch, and LUT compilation.
+
+\begin{table}[t]
+\centering
+\caption{Feature comparison of open-source KAN libraries on Apple Silicon.}
+\label{tab:analogs}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Library & Backend & Basis Families & Custom GPU Kernels & CPU/AMX \& LUT \\
+\midrule
+\texttt{pykan}~\cite{liu2024kan} & PyTorch & B-Spline, MultKAN & No & No \\
+\texttt{efficient-kan}~\cite{blealtan2024efficientkan} & PyTorch & B-Spline & No & No \\
+\texttt{fast-kan} / \texttt{faster-kan}~\cite{li2024fastkan,delis2024fasterkan} & PyTorch & RBF or RSWAF & No & No \\
+\texttt{KANLib}~\cite{hoever2024kanlib} & PyTorch & B-Spline, RBF & No & No \\
+\texttt{mlx-kan}~\cite{guelmez2024mlxkan} & MLX & B-Spline & No & No \\
+\textbf{\texttt{mlx-KANs} (ours)} & \textbf{MLX + Metal + C99} & \textbf{12+ families + Conv/KAT/GRU} & \textbf{Yes (10 MSL files)} & \textbf{Yes} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{System Architecture}
+\label{sec:arch}
+
+\texttt{mlx-KANs} is structured in four layers that share Apple Silicon's unified memory without host--device copies:
+
+\paragraph{1. Python/MLX Layer (\texttt{src/mlx\_kans/}).}
+All layers inherit from \texttt{KANLayerBase(mlx.nn.Module)} and integrate directly with \texttt{mlx.nn.value\_and\_grad}. A factory (\texttt{KANLinear}) and container (\texttt{KAN}) switch basis families through a single \texttt{variant} key covering B-splines, Gaussian RBF, RSWAF, ReLU-KAN, Chebyshev (first and second kind), Jacobi, Legendre, Gegenbauer, Hermite, Laguerre, Bernstein, Fourier, wavelets (\texttt{mexican\_hat}, \texttt{morlet}, \texttt{dog}, \texttt{shannon}), and group-rational Pad\'e activations. Composite modules include \texttt{MultKANLayer}, \texttt{KANConv1d/2d}, \texttt{KATBlock}/\texttt{KANAttention}, and \texttt{KANGRU}.
+
+\paragraph{2. Custom Metal Kernels (\texttt{src/mlx\_kans/metal/}).}
+Ten MSL files are dynamically compiled and cached via \texttt{mx.fast.metal\_kernel}, each paired with an analytical \texttt{.vjp} backward rule. Three design choices govern GPU speed:
+\begin{enumerate}
+  \item \emph{Sparse register-resident B-splines (\texttt{bspline.metal}):} Following Algorithms A2.1--A2.3 of Piegl and Tiller~\cite{piegl1997nurbs}, each GPU thread locates the active knot span $s$ via binary search (\texttt{bspline\_find\_span}) and evaluates only the $k+1$ nonzero basis functions. For common spline orders $k \in \{1, 2, 3\}$, unrolled templates keep all intermediate values in thread-local registers; analytical derivatives $B'_{m,k}(x)$ are computed directly during the VJP pass.
+  \item \emph{Fused wavelet reduction (\texttt{wavelet.metal}):} A naive implementation of \texttt{WavKAN} builds a $(B, D_{\text{out}}, D_{\text{in}})$ intermediate tensor (32\,MB in \texttt{fp32} for $B=128, D=256$ before autograd buffers). Our fused Metal kernel evaluates the wavelet on the fly in registers and accumulates the reduction along $D_{\text{in}}$ directly into the output buffer.
+  \item \emph{Safe Pad\'e and gather-based convolutions (\texttt{rational.metal}, \texttt{conv\_kan.metal}):} Rational KAT layers evaluate degree-5/4 polynomials by Horner's rule with denominator $1 + |S_g(x)|$ to avoid division by zero. Convolutional backward passes use a gather-based \texttt{col2im} kernel to avoid atomic contention.
+\end{enumerate}
+
+\paragraph{3. Native C99/Objective-C Module (\texttt{csrc/}).}
+The C extension provides three CPU-oriented routines. First, it solves regularized least-squares problems in double precision (\texttt{float64}) via Cholesky decomposition for numerically stable \texttt{extend\_grid} updates. Second, it runs heuristic symbolic fitting over 16 elementary functions ($x, x^2, x^3, \sin, \cos, \exp, \ln, \sqrt{|x|}, \tanh$, etc.) with affine parameter fitting $y \approx a\,f(bx+c) + d$. Third, \texttt{forward\_amx} pairs ARM64 NEON B-spline evaluation with Apple Accelerate \texttt{cblas\_sgemm} on the AMX matrix coprocessor. A standalone dynamic library (\texttt{libmlx\_kans.dylib}) with a C header (\texttt{include/mlx\_kans.h}) exposes these routines without Python.
+
+\paragraph{4. Lookup-Table Inference (\texttt{BakedLUTKANLayer}).}
+Any trained additive KAN layer can be discretized over a calibrated domain $[x_{\min}, x_{\max}]$ onto a uniform grid of $L$ points per edge. At inference time, \texttt{BakedLUTKANLayer} looks up adjacent table entries in $O(1)$ and reconstructs the edge output via linear or cubic Catmull--Rom interpolation in \texttt{fp32} or \texttt{fp16}.
+
+\section{Experiments}
+\label{sec:exp}
+
+All experiments were executed on an Apple M1 (8-core CPU, integrated Metal GPU with SIMD width 32, unified memory) running macOS 26.3.1, Python 3.12.6, PyTorch 2.15.0, and \texttt{mlx-KANs} 0.1.1. Every timing uses 10 warmup iterations followed by 40 timed iterations with explicit synchronization (\texttt{mx.eval} or \texttt{torch.mps.synchronize}). Correctness of all forward passes, finite-difference gradients, native C routines, and edge cases is verified by 286 automated \texttt{pytest} and \texttt{Hypothesis} tests (passing in 26\,s). All results below are reproduced by \texttt{paper/run\_experiments.py}.
+
+\subsection{Cross-Framework Comparison and WavKAN Fusion}
+
+Figure~\ref{fig:cross}(a) compares a single $256 \times 256$ B-spline KAN layer ($B=128, G=8, k=3$, \texttt{fp32}) across frameworks, alongside an MLX \texttt{Linear + SiLU} MLP layer of the same width. On Apple M1, PyTorch MPS (\texttt{efficient-kan}) takes 4.45\,ms forward and 5.34\,ms forward+backward, which is slower than PyTorch CPU (3.53\,ms and 4.13\,ms) and confirms that PyTorch's MPS dispatch handles recursive spline loops poorly. Naive MLX (\texttt{mlx-kan} style) reduces latency to 1.98\,ms / 2.26\,ms, and \texttt{mlx-KANs} Metal kernels reach \textbf{1.03\,ms} forward and \textbf{1.83\,ms} forward+backward: \textbf{4.34$\times$} faster than PyTorch MPS on forward passes and \textbf{2.93$\times$} faster on full training steps (3.45$\times$ / 2.26$\times$ over PyTorch CPU). Pure MLP matrix multiplication remains faster (0.35\,ms / 0.85\,ms), which reflects the inherent extra computation of spline bases, but custom Metal kernels shrink the KAN--MLP forward gap from 12.9$\times$ (PyTorch MPS) to 2.97$\times$.
+
+Figure~\ref{fig:cross}(b) isolates the effect of kernel fusion on \texttt{WavKAN} (Mexican-hat wavelet, $B=128, D=256$, \texttt{fp32}). Materializing the 3D intermediate tensor in naive MLX consumes 129.3\,MB peak memory on forward passes and 450.6\,MB on forward+backward passes, taking 10.64\,ms and 33.43\,ms respectively. Our fused Metal kernel drops peak memory to \textbf{2.88\,MB} (44.9$\times$ reduction) and \textbf{4.85\,MB} (92.9$\times$ reduction), cutting latency to \textbf{0.77\,ms} (13.87$\times$ faster) and \textbf{1.61\,ms} (20.83$\times$ faster).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_cross_framework.pdf}
+  \caption{(a) Forward and forward+backward latency of a $256\times 256$ \texttt{BSplineKAN} layer ($B=128, G=8, k=3$, \texttt{fp32}) across frameworks on Apple M1, with an MLX MLP layer as reference. (b) Peak memory of naive MLX vs.\ our fused Metal kernel on \texttt{WavKAN} ($B=128, D=256$, \texttt{fp32}).}
+  \label{fig:cross}
+\end{figure}
+
+\subsection{CPU/AMX vs.\ Metal GPU Crossover}
+
+Submitting a Metal command buffer incurs a fixed latency floor of roughly 0.34--0.43\,ms on Apple M1. To quantify when CPU execution via ARM64 NEON and Apple Accelerate AMX outperforms the GPU, we swept batch size $B \in \{1, 2, 4, 8, 16, 32, 64, 128\}$ across layer widths $D \in \{64, 128, 256\}$ for \texttt{BSplineKANLayer}$(D, D, G=8, k=3)$ in \texttt{fp32}. As shown in Figure~\ref{fig:amx}, \texttt{forward\_amx} is faster than Metal GPU across the entire tested grid: at $B=1$, it achieves 0.021\,ms vs.\ 0.340\,ms for $D=128$ (\textbf{15.85$\times$} speedup) and 0.042\,ms vs.\ 0.417\,ms for $D=256$ (\textbf{9.94$\times$} speedup). Even at $B=128, D=256$, \texttt{forward\_amx} runs in 0.424\,ms against 0.949\,ms on Metal GPU (2.24$\times$). Metal GPU takes over on larger widths, batched training (where backward passes are GPU-bound), and fused multi-layer workloads.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_amx_crossover.pdf}
+  \caption{(a) Forward latency of Metal GPU vs.\ CPU/Accelerate AMX (\texttt{forward\_amx}) for \texttt{BSplineKANLayer}$(D, D)$ across batch sizes $B$ and widths $D$. (b) Resulting CPU/AMX speedup factor over Metal GPU.}
+  \label{fig:amx}
+\end{figure}
+
+\subsection{BakedLUT Accuracy and Bandwidth Trade-Offs}
+
+Figure~\ref{fig:lut} reports the approximation error (evaluated on a trained 2D \texttt{BSplineKAN} over 512 interior test points in $[-0.95, 0.95]^2$) and inference latency ($B=128, D=256$) of \texttt{BakedLUT} across table sizes $L \in \{32, 64, 128, 256, 512\}$, interpolation modes (\texttt{linear} vs.\ \texttt{cubic} Catmull--Rom), and precisions (\texttt{fp32} vs.\ \texttt{fp16}). Increasing $L$ from 32 to 512 reduces RMSE by nearly two orders of magnitude, from $2.47\times 10^{-2}$ to $3.42\times 10^{-4}$ (max error $4.3\times 10^{-3}$), with negligible accuracy loss from \texttt{fp16} storage.
+
+The latency plot in Figure~\ref{fig:lut}(b) exposes a clear memory-bandwidth trade-off on Apple M1. At $D=256$, a $256\times 256\times L$ lookup table occupies $128$\,MB in \texttt{fp32} at $L=512$, exceeding GPU L2 cache. Consequently, \texttt{fp32} cubic Catmull--Rom (which fetches four table entries per edge) slows to 2.30\,ms, slower than the compute-bound exact Metal B-spline kernel (0.92\,ms). Switching to \texttt{fp16} halves memory traffic: \texttt{fp16} linear \texttt{BakedLUT} runs in \textbf{0.83--0.89\,ms} across $L \in [128, 512]$, beating both exact Metal B-splines and naive MLX (1.98\,ms) while preserving $10^{-3}$--$10^{-4}$ RMSE.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_lut_ablation.pdf}
+  \caption{(a) \texttt{BakedLUT} approximation RMSE vs.\ table size $L$ for linear and cubic Catmull--Rom interpolation in \texttt{fp32} and \texttt{fp16}. (b) Forward latency at $B=128, D=256$ compared against the exact fused Metal B-spline kernel (0.92\,ms).}
+  \label{fig:lut}
+\end{figure}
+
+\subsection{Scientific Function Approximation}
+
+To evaluate end-to-end training beyond layer microbenchmarks, we trained four models for 300 AdamW steps (800 training points, 400 test points) on three analytic targets: the 2D KAN benchmark $\sin(\pi x_1) + 0.5 x_2^2$, Feynman I.15.3x relativistic velocity addition $(u+v)/(1+uv)$ on $[-0.85, 0.85]^2$, and Feynman I.29.16 3D wave interference $\sqrt{a^2 + b^2 + 2ab\cos(\pi\theta)}$~\cite{udrescu2020feynman}. For \texttt{BSplineKAN}, we trained 150 steps at $G=4$, called \texttt{extend\_grid(10)} (using the C99 \texttt{float64} Cholesky solver), and fine-tuned for 150 steps. The MLP baseline uses two hidden layers of width 32 with SiLU activations ($\approx 3\times$ more parameters).
+
+Table~\ref{tab:feynman} and Figure~\ref{fig:feynman} show the results. On all three benchmarks, \texttt{BSplineKAN} with grid extension achieves the lowest test RMSE (2.0$\times$ to 3.4$\times$ lower than the MLP) with 2.7$\times$ to 3.4$\times$ fewer parameters and nearly identical wall-clock training time (0.31--0.36\,s vs.\ 0.31\,s). \texttt{FastKAN} ranks second on every task, while \texttt{ChebyKAN} trains fastest (0.24--0.25\,s) at higher error.
+
+\begin{table}[t]
+\centering
+\caption{Test RMSE, parameter count, and wall-clock training time (300 AdamW steps on Apple M1) across three scientific function approximation benchmarks.}
+\label{tab:feynman}
+\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Benchmark & Model & Params & Test RMSE $\downarrow$ & Train Time (s) \\
+\midrule
+$\sin(\pi x_1) + 0.5 x_2^2$ & \textbf{BSplineKAN (\texttt{extend\_grid})} & 345 & \textbf{0.0036} & 0.305 \\
+ & FastKAN (RBF) & 225 & 0.0046 & 0.330 \\
+ & ChebyKAN ($\deg=6$) & 177 & 0.0175 & 0.250 \\
+ & MLP (SiLU, 32-32) & 1185 & 0.0071 & 0.308 \\
+\midrule
+Feynman I.15.3x & \textbf{BSplineKAN (\texttt{extend\_grid})} & 345 & \textbf{0.0047} & 0.332 \\
+$(u+v)/(1+uv)$ & FastKAN (RBF) & 225 & 0.0078 & 0.328 \\
+ & ChebyKAN ($\deg=6$) & 177 & 0.0199 & 0.240 \\
+ & MLP (SiLU, 32-32) & 1185 & 0.0158 & 0.307 \\
+\midrule
+Feynman I.29.16 & \textbf{BSplineKAN (\texttt{extend\_grid})} & 457 & \textbf{0.0407} & 0.361 \\
+Wave interference (3D) & FastKAN (RBF) & 297 & 0.0451 & 0.359 \\
+ & ChebyKAN ($\deg=6$) & 233 & 0.0647 & 0.249 \\
+ & MLP (SiLU, 32-32) & 1217 & 0.0835 & 0.307 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/fig4_feynman.pdf}
+  \caption{Test RMSE (log scale) across three scientific approximation benchmarks on Apple M1 after 300 AdamW steps.}
+  \label{fig:feynman}
+\end{figure}
+
+\section{Limitations and Future Work}
+\label{sec:limits}
+
+Several limitations should be noted. First, all empirical measurements in this version were collected on a single base Apple M1; scaling behavior on higher-bandwidth Pro/Max chips and newer M-series generations (including hardware \texttt{bfloat16} and SME instructions) remains to be profiled. Second, \texttt{mlx-KANs} is tied to macOS and Apple Silicon by design due to its direct reliance on Metal, MLX, and Accelerate. Third, \texttt{forward\_amx} supports inference only (\texttt{fp32}, without autograd), polynomial degrees are capped at 32 to avoid numerical overflow, and \texttt{BakedLUT} applies only to additive layers within the calibrated input domain (out-of-range inputs are clamped). Future work includes \texttt{int8} LUT quantization to further reduce GPU memory traffic, multi-chip M3/M4 benchmarks, and larger-scale vision and sequence evaluations for \texttt{KANConv2d} and \texttt{KATBlock}.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \texttt{mlx-KANs}, an open-source library bringing 12+ KAN basis families, fused Metal GPU kernels with analytical VJPs, a C99/Accelerate AMX CPU backend, and $O(1)$ \texttt{BakedLUT} compilation to Apple Silicon. Measurements on Apple M1 show 4.34$\times$ forward and 2.93$\times$ forward+backward speedups over PyTorch MPS on \texttt{BSplineKAN}. Fused \texttt{WavKAN} runs 20.8$\times$ faster with 92.9$\times$ lower peak memory, \texttt{forward\_amx} reduces small-batch latency by up to 15.85$\times$, and \texttt{BSplineKAN} reaches 2.0$\times$--3.4$\times$ lower test RMSE than MLPs on Feynman benchmarks. The code, tests, and paper reproduction scripts are released under the MIT license.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

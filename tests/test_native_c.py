@@ -42,7 +42,7 @@ def test_adaptive_grid_update_and_extend_preserves_function():
     mx.eval(y_after_update)
     np.testing.assert_allclose(np.asarray(y_after_update), np.asarray(y_before), rtol=5e-2, atol=5e-2)
 
-    # 2. Coarse-to-fine grid extension G=5 -> G=12 should preserve function VERY accurately!
+    # 2. Coarse-to-fine grid extension G=5 -> G=12 should preserve the function accurately
     layer.extend_grid(new_grid_size=12, x=x)
     assert layer.grid_size == 12
     assert layer.w_spl.shape == (4, 15, 5)

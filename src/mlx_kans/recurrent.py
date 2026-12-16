@@ -33,6 +33,8 @@ class KANGRUCell(nn.Module):
         x = _ensure_mx(x)
         if x.ndim < 1 or x.shape[-1] != self.input_size:
             raise ValueError(f"KANGRUCell expects [..., {self.input_size}], got shape {x.shape}.")
+        if not mx.issubdtype(x.dtype, mx.floating):
+            x = x.astype(mx.float32)
         expected_h_shape = (*x.shape[:-1], self.hidden_size)
         if h is None:
             h = mx.zeros(expected_h_shape, dtype=x.dtype)
@@ -40,6 +42,8 @@ class KANGRUCell(nn.Module):
             h = _ensure_mx(h)
             if h.shape != expected_h_shape:
                 raise ValueError(f"KANGRUCell expects hidden state shape {expected_h_shape}, got {h.shape}.")
+            if not mx.issubdtype(h.dtype, mx.floating):
+                h = h.astype(mx.float32)
         xh = mx.concatenate([x, h], axis=-1)
         zr = mx.sigmoid(self.gate_zr(xh))
         z = zr[..., : self.hidden_size]
@@ -69,11 +73,15 @@ class KANGRU(nn.Module):
         x = _ensure_mx(x)
         if x.ndim != 3 or x.shape[-1] != self.cell.input_size:
             raise ValueError(f"KANGRU expects [B, T, {self.cell.input_size}], got shape {x.shape}.")
+        if not mx.issubdtype(x.dtype, mx.floating):
+            x = x.astype(mx.float32)
         B, T, _ = x.shape
         if h0 is not None:
             h0 = _ensure_mx(h0)
             if h0.shape != (B, self.cell.hidden_size):
                 raise ValueError(f"KANGRU expects h0 shape {(B, self.cell.hidden_size)}, got {h0.shape}.")
+            if not mx.issubdtype(h0.dtype, mx.floating):
+                h0 = h0.astype(mx.float32)
             h = h0
         else:
             h = mx.zeros((B, self.cell.hidden_size), dtype=x.dtype)

@@ -537,7 +537,7 @@ class TestPythonBugsAndValidation:
             y0 = layer(x0_16)
             mx.eval(y0)
             assert y0.dtype == mx.float32 and y0.shape == (0, 5)
-            # int32 input promoted cleanly to float32 (not truncated to int32!)
+            # int32 input promoted cleanly to float32 (not truncated to int32)
             yi = layer(x_i32)
             yf = layer(x_f32)
             mx.eval(yi, yf)

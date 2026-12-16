@@ -204,10 +204,13 @@ class KANLayerBase(nn.Module):
 
     def regularization_loss(self, l1_weight: float = 1.0, entropy_weight: float = 0.0) -> mx.array:
         """Compute L1 + entropy sparsity regularization over trainable edge weights."""
+        _non_edge_suffixes = ("bias", "norm.weight", "scale", "mu", "centers", "inv_scale")
         total = mx.array(0.0, dtype=mx.float32)
         flat_params: Any = tree_flatten(self.trainable_parameters())
         for name, param in flat_params:
-            if not isinstance(param, mx.array) or name == "bias" or name.endswith(".bias"):
+            if not isinstance(param, mx.array):
+                continue
+            if any(name == s or name.endswith("." + s) for s in _non_edge_suffixes):
                 continue
             abs_p = mx.abs(param.astype(mx.float32))
             l1 = mx.mean(abs_p)
@@ -318,6 +321,8 @@ class KANLayerBase(nn.Module):
         if x.ndim < 1 or x.shape[-1] != self.in_features:
             raise ValueError(f"Expected x last dim == {self.in_features}, got shape {x.shape}.")
         x2 = x.reshape(-1, self.in_features)
+        if x2.shape[0] == 0:
+            raise ValueError("edge_scores requires at least 1 sample (got empty batch).")
         y_edges = self.eval_edges_batch(x2)
         mx.eval(y_edges)
         return native.edge_importance(y_edges)
@@ -392,6 +397,13 @@ class BSplineKANLayer(KANLayerBase):
             self.w_base = None
         self.bias = mx.zeros((out_features,), dtype=dtype) if use_bias else None
 
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        """Cast module parameters to `dtype`, preserving the float32 spline knot `grid`."""
+        orig_grid = self.grid
+        super().set_dtype(dtype, predicate=predicate)
+        self.grid = orig_grid
+        self.freeze(keys=["grid"], recurse=False)
+
     def __call__(self, x: mx.array | np.ndarray) -> mx.array:
         if self.backend == "amx":
             return self._amx_return(x, self.w_spl, self.forward_amx(x), self.w_base, self.bias)
@@ -451,6 +463,12 @@ class BSplineKANLayer(KANLayerBase):
         if x.ndim < 1 or x.shape[-1] != self.in_features:
             raise ValueError(f"Expected x last dim == {self.in_features}, got shape {x.shape}.")
         x2 = x.reshape(-1, self.in_features).astype(mx.float32)
+        if x2.shape[0] == 0:
+            raise ValueError("update_grid requires at least 1 sample (got empty batch).")
+        if not (math.isfinite(float(grid_eps)) and math.isfinite(float(margin)) and math.isfinite(float(ridge_lambda)) and float(ridge_lambda) >= 0.0):
+            raise ValueError(
+                f"grid_eps ({grid_eps}), margin ({margin}), and ridge_lambda ({ridge_lambda}) must be finite with ridge_lambda >= 0."
+            )
         old_basis = bspline_basis(x2, self.grid, k=self.spline_order)
         y_spl = mx.transpose(mx.matmul(mx.transpose(old_basis, (1, 0, 2)), self.w_spl.astype(mx.float32)), (1, 0, 2))
         mx.eval(x2, y_spl)
@@ -473,8 +491,14 @@ class BSplineKANLayer(KANLayerBase):
         ridge_lambda: float = 1e-5,
     ) -> None:
         """Refine B-spline grid to higher resolution (coarse-to-fine KAN training!)."""
+        if isinstance(new_grid_size, bool) or not isinstance(new_grid_size, int):
+            raise ValueError(f"new_grid_size must be an int, got {type(new_grid_size).__name__}.")
         if new_grid_size <= self.grid_size:
             raise ValueError(f"new_grid_size ({new_grid_size}) must exceed current grid_size ({self.grid_size}).")
+        if not (math.isfinite(float(grid_eps)) and math.isfinite(float(margin)) and math.isfinite(float(ridge_lambda)) and float(ridge_lambda) >= 0.0):
+            raise ValueError(
+                f"grid_eps ({grid_eps}), margin ({margin}), and ridge_lambda ({ridge_lambda}) must be finite with ridge_lambda >= 0."
+            )
         if x is None:
             k = self.spline_order
             G = self.grid_size
@@ -490,6 +514,8 @@ class BSplineKANLayer(KANLayerBase):
             if x.ndim < 1 or x.shape[-1] != self.in_features:
                 raise ValueError(f"Expected x last dim == {self.in_features}, got shape {x.shape}.")
             x2 = x.reshape(-1, self.in_features).astype(mx.float32)
+            if x2.shape[0] == 0:
+                raise ValueError("extend_grid requires at least 1 sample when x is provided (got empty batch).")
 
         old_basis = bspline_basis(x2, self.grid, k=self.spline_order)
         y_spl = mx.transpose(mx.matmul(mx.transpose(old_basis, (1, 0, 2)), self.w_spl.astype(mx.float32)), (1, 0, 2))
@@ -578,7 +604,9 @@ class FastKANLayer(KANLayerBase):
 
     def __call__(self, x: mx.array | np.ndarray) -> mx.array:
         if self.backend == "amx":
-            return self._amx_return(x, self.w_rbf, self.forward_amx(x), self.w_base, self.bias)
+            norm_w = getattr(self.norm, "weight", None) if self.norm is not None else None
+            norm_b = getattr(self.norm, "bias", None) if self.norm is not None else None
+            return self._amx_return(x, self.w_rbf, self.forward_amx(x), self.w_base, self.bias, norm_w, norm_b)
         x = _ensure_mx(x)
         if self.norm is not None:
             if not mx.issubdtype(x.dtype, mx.floating):
@@ -641,6 +669,13 @@ class FastKANLayer(KANLayerBase):
 
     def eval_edges_batch(self, x: mx.array) -> mx.array:
         x2, orig = self._prepare_edges_input(x)
+        if x2.shape[0] == 0:
+            norm_w = getattr(self.norm, "weight", None) if self.norm is not None else None
+            norm_b = getattr(self.norm, "bias", None) if self.norm is not None else None
+            out_dt = _promoted_dtype(x2, self.centers, self.inv_scale, self.w_rbf, self.w_base, norm_w, norm_b)
+            return self._restore_edges_output(
+                mx.zeros((0, self.out_features, self.in_features), dtype=out_dt), orig
+            )
         x_in = self.norm(x2) if self.norm is not None else x2
         if self.per_input_grid:
             u = (x_in[:, :, None] - self.centers[None, :, :]) * self.inv_scale[None, :, :]
@@ -738,10 +773,12 @@ class ReLUKANLayer(KANLayerBase):
         inv_kp1 = 1.0 / float(self.k + 1)
         idx = mx.arange(K, dtype=mx.float32)
         pos = (t.astype(mx.float32) - lo) * inv_h
-        t1 = nn.relu((idx[None, :] + 1.0) - pos[:, None]) * inv_kp1
-        t2 = nn.relu(pos[:, None] - (idx[None, :] - self.k)) * inv_kp1
+        in_support = (pos > float(-(self.k + 1))) & (pos < float(K + 1))
+        pos_safe = mx.where(in_support, pos, 0.0)
+        t1 = nn.relu((idx[None, :] + 1.0) - pos_safe[:, None]) * inv_kp1
+        t2 = nn.relu(pos_safe[:, None] - (idx[None, :] - self.k)) * inv_kp1
         q = 4.0 * t1 * t2
-        R = (q * q).astype(out_dt)  # [L, K]
+        R = mx.where(in_support[:, None], q * q, 0.0).astype(out_dt)  # [L, K]
         R_exp = mx.broadcast_to(R[None, :, :], (self.in_features, L, K))
         out = mx.matmul(R_exp, self.w_relu)
         if self.w_base is not None and self.base_activation not in (None, "none"):
@@ -752,16 +789,22 @@ class ReLUKANLayer(KANLayerBase):
     def eval_edges_batch(self, x: mx.array) -> mx.array:
         x2, orig = self._prepare_edges_input(x)
         out_dt = _promoted_dtype(x2, self.w_relu, self.w_base)
+        if x2.shape[0] == 0:
+            return self._restore_edges_output(
+                mx.zeros((0, self.out_features, self.in_features), dtype=out_dt), orig
+            )
         K = self.grid_size + self.k
         lo, hi = self.grid_range
         inv_h = float(self.grid_size) / (hi - lo)
         inv_kp1 = 1.0 / float(self.k + 1)
         idx = mx.arange(K, dtype=mx.float32)
         pos = (x2.astype(mx.float32) - lo) * inv_h
-        t1 = nn.relu((idx[None, None, :] + 1.0) - pos[:, :, None]) * inv_kp1
-        t2 = nn.relu(pos[:, :, None] - (idx[None, None, :] - self.k)) * inv_kp1
+        in_support = (pos > float(-(self.k + 1))) & (pos < float(K + 1))
+        pos_safe = mx.where(in_support, pos, 0.0)
+        t1 = nn.relu((idx[None, None, :] + 1.0) - pos_safe[:, :, None]) * inv_kp1
+        t2 = nn.relu(pos_safe[:, :, None] - (idx[None, None, :] - self.k)) * inv_kp1
         q = 4.0 * t1 * t2
-        R = (q * q).astype(out_dt)  # [B, D_in, K]
+        R = mx.where(in_support[:, :, None], q * q, 0.0).astype(out_dt)  # [B, D_in, K]
         out = mx.matmul(mx.transpose(R, (1, 0, 2)), self.w_relu)  # [D_in, B, D_out]
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_x = _apply_base_act_mlx(x2, ACT_MAP[self.base_activation])
@@ -1136,7 +1179,7 @@ class WavKANLayer(KANLayerBase):
     """Wavelet KAN (Bozorgasl & Chen, 2024) with Mexican Hat, Morlet, DoG, or Shannon wavelets.
 
     Learns per-edge translation (mu), scale (scale), and amplitude (w_wav) without
-    ever materializing the O(B * D_in * D_out) 3D tensor!
+    ever materializing the O(B * D_in * D_out) 3D tensor.
     """
 
     def __init__(
@@ -1349,7 +1392,12 @@ class GRKANLayer(KANLayerBase):
             return self._amx_return(
                 x, self.weight, self.forward_amx(x), self.rational.a, self.rational.b, self.bias
             )
-        h = self.rational(x)
+        x_arr = _ensure_mx(x)
+        if x_arr.ndim < 1 or x_arr.shape[-1] != self.in_features:
+            raise ValueError(
+                f"GRKANLayer expects input with last dim {self.in_features}, got shape {x_arr.shape}."
+            )
+        h = self.rational(x_arr)
         if h.size == 0:
             out_dt = _promoted_dtype(h, self.weight, self.bias)
             return mx.zeros((*h.shape[:-1], self.out_features), dtype=out_dt)
@@ -1411,8 +1459,6 @@ class MultKANLayer(KANLayerBase):
         self.inner = KANLinear(in_features, internal_out, variant=variant, **kan_kwargs)
 
     def __call__(self, x: mx.array | np.ndarray) -> mx.array | np.ndarray:
-        if isinstance(x, np.ndarray) and getattr(self.inner, "backend", None) != "amx":
-            x = mx.array(x, dtype=mx.float32)
         h = self.inner(x)
         if self.n_mult == 0:
             return h
@@ -1534,7 +1580,9 @@ class BakedLUTKANLayer(nn.Module):
             if isinstance(x, np.ndarray):
                 return y_np
             x_dt = x if mx.issubdtype(x.dtype, mx.floating) else mx.array(0.0, dtype=mx.float32)
-            out_dt = _promoted_dtype(x_dt, self.lut, self.bias)
+            norm_w = getattr(self.norm, "weight", None) if self.norm is not None else None
+            norm_b = getattr(self.norm, "bias", None) if self.norm is not None else None
+            out_dt = _promoted_dtype(x_dt, self.lut, self.bias, norm_w, norm_b)
             return cast(mx.array, _amx_no_grad_barrier(x, self.lut, mx.array(y_np, dtype=out_dt)))
         if self.norm is not None:
             x = _ensure_mx(x)

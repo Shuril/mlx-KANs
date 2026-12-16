@@ -1,6 +1,6 @@
 // mlx_kans/metal/wavelet.metal
 // WavKAN (Bozorgasl & Chen, 2024) zero-3D-allocation fused forward & backward.
-// Parameter layout: w_wav, mu, scale, w_base all [D_in, D_out] (100% coalesced across D_out!)
+// Parameter layout: w_wav, mu, scale, w_base all [D_in, D_out] (coalesced across D_out).
 // WAVELET_TYPE template:
 //   0 = Mexican Hat (Ricker): (1 - t^2) * exp(-0.5 * t^2)
 //   1 = Morlet:               cos(5t) * exp(-0.5 * t^2)
@@ -119,7 +119,7 @@ inline float safe_inv_scale(float s) {
 
 // @kernel: wavkan_fwd_fused
 // 2D register-tiled (TILE_B batch rows x 4 outputs) fused forward:
-// shares w_wav, mu, safe_inv_scale(scale), w_base across TILE_B batch rows!
+// shares w_wav, mu, safe_inv_scale(scale), w_base across TILE_B batch rows.
 // Inputs: x [B, D_in], w_wav [D_in, D_out], mu [D_in, D_out], scale [D_in, D_out], w_base [D_in, D_out], bias [D_out]
 // Outputs: y [B, D_out]
 // Grid: ((D_out + 3) / 4, (B + TILE_B - 1) / TILE_B, 1)
@@ -294,8 +294,8 @@ inline float safe_inv_scale(float s) {
 }
 
 // @kernel: wavkan_bwd_dx
-// 4-batch-tiled SIMD-cooperative exact analytical dX kernel (32 lanes per (b_tile, d), zero atomics!)
-// Shares w_wav, mu, safe_inv_scale(scale), and w_base loads across 4 batch rows!
+// 4-batch-tiled SIMD-cooperative analytical dX kernel (32 lanes per (b_tile, d), no atomics).
+// Shares w_wav, mu, safe_inv_scale(scale), and w_base loads across 4 batch rows.
 // Inputs: x [B, D_in], w_wav [D_in, D_out], mu [D_in, D_out], scale [D_in, D_out], w_base [D_in, D_out], dy [B, D_out]
 // Outputs: dx [B, D_in]
 // Grid: (32 * D_in, (B + 3) / 4, 1), Threadgroup: (32, tg_y, 1)
@@ -396,8 +396,8 @@ inline float safe_inv_scale(float s) {
 }
 
 // @kernel: wavkan_bwd_params
-// Vec4 4-output-per-thread parallel reduction over B computing dW_wav, dMu, dScale simultaneously!
-// (dW_base is computed via MLX tiled GEMM act(x).T @ dy to avoid redundant base_act calls!)
+// Vec4 4-output-per-thread parallel reduction over B computing dW_wav, dMu, dScale together.
+// (dW_base is computed via MLX tiled GEMM act(x).T @ dy to avoid redundant base_act calls.)
 // Inputs: x [B, D_in], w_wav [D_in, D_out], mu [D_in, D_out], scale [D_in, D_out], dy [B, D_out]
 // Outputs: dw_wav [D_in, D_out], dmu [D_in, D_out], dscale [D_in, D_out]
 // Grid: ((D_out + 3) / 4, D_in, 1)
@@ -415,15 +415,22 @@ inline float safe_inv_scale(float s) {
     size_t idx = size_t(d) * size_t(D_out) + size_t(o0);
 
     if (rem == 4) {
-        float w0 = float(w_wav[idx]), w1 = float(w_wav[idx + 1]), w2 = float(w_wav[idx + 2]), w3 = float(w_wav[idx + 3]);
-        float m0 = float(mu[idx]), m1 = float(mu[idx + 1]), m2 = float(mu[idx + 2]), m3 = float(mu[idx + 3]);
-        float rs0 = float(scale[idx]), rs1 = float(scale[idx + 1]), rs2 = float(scale[idx + 2]), rs3 = float(scale[idx + 3]);
-        bool c0 = !metal::isnan(rs0) && (metal::fabs(rs0) <= 1e-5f);
-        bool c1 = !metal::isnan(rs1) && (metal::fabs(rs1) <= 1e-5f);
-        bool c2 = !metal::isnan(rs2) && (metal::fabs(rs2) <= 1e-5f);
-        bool c3 = !metal::isnan(rs3) && (metal::fabs(rs3) <= 1e-5f);
-        float is0 = safe_inv_scale(rs0), is1 = safe_inv_scale(rs1), is2 = safe_inv_scale(rs2), is3 = safe_inv_scale(rs3);
-        float wi0 = w0 * is0, wi1 = w1 * is1, wi2 = w2 * is2, wi3 = w3 * is3;
+        bool aligned4 = ((D_out & 3) == 0);
+        float4 wv = aligned4
+            ? kan_load_f4(w_wav + idx)
+            : float4(float(w_wav[idx]), float(w_wav[idx + 1]), float(w_wav[idx + 2]), float(w_wav[idx + 3]));
+        float4 mv = aligned4
+            ? kan_load_f4(mu + idx)
+            : float4(float(mu[idx]), float(mu[idx + 1]), float(mu[idx + 2]), float(mu[idx + 3]));
+        float4 rsv = aligned4
+            ? kan_load_f4(scale + idx)
+            : float4(float(scale[idx]), float(scale[idx + 1]), float(scale[idx + 2]), float(scale[idx + 3]));
+        bool c0 = !metal::isnan(rsv.x) && (metal::fabs(rsv.x) <= 1e-5f);
+        bool c1 = !metal::isnan(rsv.y) && (metal::fabs(rsv.y) <= 1e-5f);
+        bool c2 = !metal::isnan(rsv.z) && (metal::fabs(rsv.z) <= 1e-5f);
+        bool c3 = !metal::isnan(rsv.w) && (metal::fabs(rsv.w) <= 1e-5f);
+        float is0 = safe_inv_scale(rsv.x), is1 = safe_inv_scale(rsv.y), is2 = safe_inv_scale(rsv.z), is3 = safe_inv_scale(rsv.w);
+        float wi0 = wv.x * is0, wi1 = wv.y * is1, wi2 = wv.z * is2, wi3 = wv.w * is3;
 
         float aw0 = 0.0f, aw1 = 0.0f, aw2 = 0.0f, aw3 = 0.0f;
         float am0 = 0.0f, am1 = 0.0f, am2 = 0.0f, am3 = 0.0f;
@@ -432,21 +439,23 @@ inline float safe_inv_scale(float s) {
         for (int b = 0; b < B; ++b) {
             float xv = float(x[size_t(b) * size_t(D_in) + size_t(d)]);
             size_t dy_off = size_t(b) * size_t(D_out) + size_t(o0);
-            float g0 = float(dy[dy_off]), g1 = float(dy[dy_off + 1]), g2 = float(dy[dy_off + 2]), g3 = float(dy[dy_off + 3]);
+            float4 gv = aligned4
+                ? kan_load_f4(dy + dy_off)
+                : float4(float(dy[dy_off]), float(dy[dy_off + 1]), float(dy[dy_off + 2]), float(dy[dy_off + 3]));
 
-            float t0 = (xv - m0) * is0, t1 = (xv - m1) * is1, t2 = (xv - m2) * is2, t3 = (xv - m3) * is3;
+            float t0 = (xv - mv.x) * is0, t1 = (xv - mv.y) * is1, t2 = (xv - mv.z) * is2, t3 = (xv - mv.w) * is3;
             float p0, dp0, p1, dp1, p2, dp2, p3, dp3;
             eval_wavelet<WTYPE>(t0, p0, dp0);
             eval_wavelet<WTYPE>(t1, p1, dp1);
             eval_wavelet<WTYPE>(t2, p2, dp2);
             eval_wavelet<WTYPE>(t3, p3, dp3);
 
-            aw0 = metal::fma(g0, p0, aw0);
-            aw1 = metal::fma(g1, p1, aw1);
-            aw2 = metal::fma(g2, p2, aw2);
-            aw3 = metal::fma(g3, p3, aw3);
+            aw0 = metal::fma(gv.x, p0, aw0);
+            aw1 = metal::fma(gv.y, p1, aw1);
+            aw2 = metal::fma(gv.z, p2, aw2);
+            aw3 = metal::fma(gv.w, p3, aw3);
 
-            float gd0 = g0 * wi0 * dp0, gd1 = g1 * wi1 * dp1, gd2 = g2 * wi2 * dp2, gd3 = g3 * wi3 * dp3;
+            float gd0 = gv.x * wi0 * dp0, gd1 = gv.y * wi1 * dp1, gd2 = gv.z * wi2 * dp2, gd3 = gv.w * wi3 * dp3;
             am0 -= gd0; am1 -= gd1; am2 -= gd2; am3 -= gd3;
             if (!c0) as0 -= gd0 * t0;
             if (!c1) as1 -= gd1 * t1;
@@ -454,12 +463,18 @@ inline float safe_inv_scale(float s) {
             if (!c3) as3 -= gd3 * t3;
         }
 
-        dw_wav[idx] = T(aw0); dw_wav[idx + 1] = T(aw1); dw_wav[idx + 2] = T(aw2); dw_wav[idx + 3] = T(aw3);
-        dmu[idx] = T(am0); dmu[idx + 1] = T(am1); dmu[idx + 2] = T(am2); dmu[idx + 3] = T(am3);
-        dscale[idx] = c0 ? T(0.0f) : T(as0);
-        dscale[idx + 1] = c1 ? T(0.0f) : T(as1);
-        dscale[idx + 2] = c2 ? T(0.0f) : T(as2);
-        dscale[idx + 3] = c3 ? T(0.0f) : T(as3);
+        if (aligned4) {
+            kan_store_f4(dw_wav + idx, float4(aw0, aw1, aw2, aw3));
+            kan_store_f4(dmu + idx, float4(am0, am1, am2, am3));
+            kan_store_f4(dscale + idx, float4(c0 ? 0.0f : as0, c1 ? 0.0f : as1, c2 ? 0.0f : as2, c3 ? 0.0f : as3));
+        } else {
+            dw_wav[idx] = T(aw0); dw_wav[idx + 1] = T(aw1); dw_wav[idx + 2] = T(aw2); dw_wav[idx + 3] = T(aw3);
+            dmu[idx] = T(am0); dmu[idx + 1] = T(am1); dmu[idx + 2] = T(am2); dmu[idx + 3] = T(am3);
+            dscale[idx] = c0 ? T(0.0f) : T(as0);
+            dscale[idx + 1] = c1 ? T(0.0f) : T(as1);
+            dscale[idx + 2] = c2 ? T(0.0f) : T(as2);
+            dscale[idx + 3] = c3 ? T(0.0f) : T(as3);
+        }
     } else {
         for (int r = 0; r < rem; ++r) {
             size_t e = idx + size_t(r);

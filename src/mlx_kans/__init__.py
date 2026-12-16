@@ -1,4 +1,4 @@
-"""mlx_kans — Kolmogorov-Arnold Networks for Apple Silicon (MLX, Metal, C/Accelerate).
+"""mlx_kans: Kolmogorov-Arnold Networks for Apple Silicon (MLX, Metal, C/Accelerate).
 
 Provides training and inference layers for common KAN variants using Metal kernels
 with custom MLX VJPs, a C/NEON/Accelerate (AMX) inference backend, and optional
@@ -34,7 +34,7 @@ from .layers import (
 from .models import BakedKAN, DeepKAN, KAN
 from .recurrent import KANGRU, KANGRUCell
 
-__version__ = "0.1.1"
+__version__ = "0.1.3"
 
 __all__ = [
     "__version__",

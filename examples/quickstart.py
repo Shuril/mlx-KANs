@@ -47,7 +47,7 @@ def main():
     sym = model.layers[0].suggest_symbolic(0, 0, x_range=(-1.0, 1.0), top_k=2)
     print(f"Top symbolic match for edge (0->0): {sym[0]['name']} (R^2={sym[0]['r2']:.4f})")
 
-    # 3. Compile trained KAN into O(1) Baked-LUT Metal inference engine (with per-layer calibration!)
+    # 3. Compile trained KAN into O(1) Baked-LUT Metal inference engine (with per-layer calibration)
     compiled = model.compile_for_inference(lut_size=256, calibration_x=x, interp="cubic")
     y_exact = model(x)
     y_baked = compiled(x)

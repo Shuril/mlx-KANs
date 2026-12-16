@@ -125,7 +125,7 @@ class TestSymbolicMathematicalProofs:
                 _assert_symbolic_zero(sp, P[n] - ref_fn(n, u), f"{kind} P_{n}")
                 _assert_symbolic_zero(sp, dP[n] - sp.diff(P[n], u), f"{kind} dP_{n}/du")
 
-        # Jacobi with arbitrary symbolic (alpha, beta) — covers Legendre & Gegenbauer
+        # Jacobi with arbitrary symbolic (alpha, beta), covering Legendre and Gegenbauer
         P = [sp.Integer(1), sp.Rational(1, 2) * (alpha - beta) + sp.Rational(1, 2) * (alpha + beta + 2) * u]
         dP = [sp.Integer(0), sp.Rational(1, 2) * (alpha + beta + 2)]
         for n in range(2, deg + 1):

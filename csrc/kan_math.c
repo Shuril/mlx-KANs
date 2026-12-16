@@ -38,7 +38,7 @@ static inline int32_t find_knot_span(const float* t, int32_t G, int32_t k, float
     if (x <= t[lo]) return lo;
     if (x >= t[hi + 1]) return hi;
     while (lo < hi) {
-        int32_t mid = (lo + hi + 1) >> 1;
+        int32_t mid = lo + ((hi - lo + 1) >> 1);
         if (x < t[mid]) {
             hi = mid - 1;
         } else {
@@ -297,7 +297,7 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
 static int cholesky_solve_multi(double* A, double* RHS, int32_t N, int32_t M) {
 #if MLX_KANS_HAS_ACCELERATE_LAPACK
     if (__builtin_available(macOS 13.3, *)) {
-        /* A is symmetric (row-major == col-major!). Transpose RHS [N, M] <-> [M, N] col-major. */
+        /* A is symmetric (row-major == col-major). Transpose RHS [N, M] <-> [M, N] col-major. */
         double* B_col = (double*)malloc((size_t)N * (size_t)M * sizeof(double));
         if (B_col) {
             for (int32_t i = 0; i < N; ++i) {
@@ -425,7 +425,7 @@ mlx_kans_status_t mlx_kans_fit_bspline_coeffs(
             return MLX_KANS_ERR_INVALID_ARG;
         }
 
-        /* Accumulate normal equations exploiting sparse support (only k+1 non-zeros!) */
+        /* Accumulate normal equations exploiting sparse support (only k+1 non-zeros) */
         for (int32_t b = 0; b < B; ++b) {
             /* y_spline layout: [B, D_in, D_out] */
             const float* yrow = y_spline + ((size_t)b * D_in + d) * D_out;
@@ -635,7 +635,14 @@ static int eval_sym_vec(
             return 1;
         case 8:
             if (u_lo < 0.0) return 0;
-            for (int32_t i = 0; i < n; ++i) out[i] = b * x_dbl[i] + c;
+            for (int32_t i = 0; i < n; ++i) {
+                double v = b * x_dbl[i] + c;
+                if (v < 0.0) {
+                    if (v < -1e-12) return 0;
+                    v = 0.0;
+                }
+                out[i] = v;
+            }
 #if MLX_KANS_HAS_ACCELERATE_LAPACK
             for (int32_t off = 0; off < n; ) {
                 int chunk = (n - off > (1 << 24)) ? (1 << 24) : (int)(n - off);
@@ -863,7 +870,7 @@ mlx_kans_status_t mlx_kans_fit_symbolic_1d(
     }
 
     /* Normalize x into [-1, 1] for inner (b', c') search so shifted/scaled domains
-     * (e.g. x in [98, 102] or [-1e-3, 1e-3]) fit all symbolic functions accurately! */
+     * (e.g. x in [98, 102] or [-1e-3, 1e-3]) fit all symbolic functions accurately. */
     double x_mid = 0.5 * (x_min + x_max);
     double x_half = 0.5 * (x_max - x_min);
     int use_norm_x = (isfinite(x_mid) && isfinite(x_half) && x_half > 0.0 && isfinite(1.0 / x_half));
@@ -877,7 +884,10 @@ mlx_kans_status_t mlx_kans_fit_symbolic_1d(
             return MLX_KANS_ERR_ALLOC;
         }
         for (int32_t i = 0; i < n; ++i) {
-            x_norm[i] = (x_dbl[i] - x_mid) * inv_x_half;
+            double xn = (x_dbl[i] - x_mid) * inv_x_half;
+            if (xn < -1.0) xn = -1.0;
+            else if (xn > 1.0) xn = 1.0;
+            x_norm[i] = xn;
         }
     }
     const double* x_search = use_norm_x ? x_norm : x_dbl;
@@ -1025,7 +1035,7 @@ mlx_kans_status_t mlx_kans_edge_importance(
         for (int32_t b = 0; b < B; ++b) {
             const float* row = y_edges + (size_t)b * E + e0;
             size_t i = 0;
-#if MLX_KANS_USE_NEON
+#if MLX_KANS_USE_NEON && defined(__aarch64__)
             for (; i + 4 <= en; i += 4) {
                 float32x4_t vf = vld1q_f32(row + i);
                 float64x2_t v0 = vcvt_f64_f32(vget_low_f32(vf));
@@ -1064,8 +1074,15 @@ mlx_kans_status_t mlx_kans_lut_eval_cpu(
     float x_max
 ) {
     if (!x || !lut || !y || B <= 0 || D_in <= 0 || D_out <= 0 || lut_size < 2 ||
+        lut_size > (1 << 24) + 1 ||
         !isfinite(x_min) || !isfinite(x_max) || !(x_max > x_min)) {
         return MLX_KANS_ERR_INVALID_ARG;
+    }
+    if ((size_t)B > (SIZE_MAX / sizeof(float)) / (size_t)D_in ||
+        (size_t)B > (SIZE_MAX / sizeof(float)) / (size_t)D_out ||
+        (size_t)D_out > (SIZE_MAX / sizeof(float)) / (size_t)D_in ||
+        (size_t)D_out * (size_t)D_in > (SIZE_MAX / sizeof(float)) / (size_t)lut_size) {
+        return MLX_KANS_ERR_ALLOC;
     }
     const float x_mid = (float)(0.5 * ((double)x_min + (double)x_max));
     const float scale = (float)((double)(lut_size - 1) / ((double)x_max - (double)x_min));

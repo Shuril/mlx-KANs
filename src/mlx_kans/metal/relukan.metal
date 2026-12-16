@@ -31,18 +31,32 @@
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
         float inv_kp1 = 1.0f / float(K_PHASE + 1);
-        for (int i = 0; i < i_start; ++i) out[i] = T(0.0f);
-        for (int i = i_start; i <= i_end; ++i) {
-            float t1 = (float(i + 1) - pos) * inv_kp1;
-            float t2 = 1.0f - t1;
-            if (t1 > 0.0f && t2 > 0.0f) {
-                float q = 4.0f * t1 * t2;
-                out[i] = T(q * q);
-            } else {
-                out[i] = T(0.0f);
+        if ((K & 3) == 0) {
+            for (int i = 0; i < K; i += 4) kan_store_f4(out + i, float4(0.0f));
+            for (int i = i_start; i <= i_end; ++i) {
+                float t1 = (float(i + 1) - pos) * inv_kp1;
+                float t2 = 1.0f - t1;
+                if (t1 > 0.0f && t2 > 0.0f) {
+                    float q = 4.0f * t1 * t2;
+                    out[i] = T(q * q);
+                }
             }
+        } else {
+            for (int i = 0; i < i_start; ++i) out[i] = T(0.0f);
+            for (int i = i_start; i <= i_end; ++i) {
+                float t1 = (float(i + 1) - pos) * inv_kp1;
+                float t2 = 1.0f - t1;
+                if (t1 > 0.0f && t2 > 0.0f) {
+                    float q = 4.0f * t1 * t2;
+                    out[i] = T(q * q);
+                } else {
+                    out[i] = T(0.0f);
+                }
+            }
+            for (int i = i_end + 1; i < K; ++i) out[i] = T(0.0f);
         }
-        for (int i = i_end + 1; i < K; ++i) out[i] = T(0.0f);
+    } else if ((K & 3) == 0) {
+        for (int i = 0; i < K; i += 4) kan_store_f4(out + i, float4(0.0f));
     } else {
         for (int i = 0; i < K; ++i) out[i] = T(0.0f);
     }
@@ -93,7 +107,7 @@
 }
 
 // @kernel: relukan_basis_act_fwd
-// Fused sparse ReLU-KAN basis [B, D_in, K] + base activation act_x [B, D_in] in ONE kernel!
+// Fused sparse ReLU-KAN basis [B, D_in, K] + base activation act_x [B, D_in] in one kernel.
 // Inputs: x [B, D_in], params [5]: [x_min, h, inv_h, inv_W, float(K)]
 // Outputs: basis [B, D_in, K], act_x [B, D_in]
 // Grid: (D_in, B, 1)
@@ -123,25 +137,39 @@
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
         float inv_kp1 = 1.0f / float(K_PHASE + 1);
-        for (int i = 0; i < i_start; ++i) out[i] = T(0.0f);
-        for (int i = i_start; i <= i_end; ++i) {
-            float t1 = (float(i + 1) - pos) * inv_kp1;
-            float t2 = 1.0f - t1;
-            if (t1 > 0.0f && t2 > 0.0f) {
-                float q = 4.0f * t1 * t2;
-                out[i] = T(q * q);
-            } else {
-                out[i] = T(0.0f);
+        if ((K & 3) == 0) {
+            for (int i = 0; i < K; i += 4) kan_store_f4(out + i, float4(0.0f));
+            for (int i = i_start; i <= i_end; ++i) {
+                float t1 = (float(i + 1) - pos) * inv_kp1;
+                float t2 = 1.0f - t1;
+                if (t1 > 0.0f && t2 > 0.0f) {
+                    float q = 4.0f * t1 * t2;
+                    out[i] = T(q * q);
+                }
             }
+        } else {
+            for (int i = 0; i < i_start; ++i) out[i] = T(0.0f);
+            for (int i = i_start; i <= i_end; ++i) {
+                float t1 = (float(i + 1) - pos) * inv_kp1;
+                float t2 = 1.0f - t1;
+                if (t1 > 0.0f && t2 > 0.0f) {
+                    float q = 4.0f * t1 * t2;
+                    out[i] = T(q * q);
+                } else {
+                    out[i] = T(0.0f);
+                }
+            }
+            for (int i = i_end + 1; i < K; ++i) out[i] = T(0.0f);
         }
-        for (int i = i_end + 1; i < K; ++i) out[i] = T(0.0f);
+    } else if ((K & 3) == 0) {
+        for (int i = 0; i < K; i += 4) kan_store_f4(out + i, float4(0.0f));
     } else {
         for (int i = 0; i < K; ++i) out[i] = T(0.0f);
     }
 }
 
 // @kernel: relukan_basis_act_bwd_dx
-// Fused sparse ReLU-KAN + base activation analytical dX in ONE kernel!
+// Fused sparse ReLU-KAN + base activation analytical dX in one kernel.
 // Inputs: x [B, D_in], dbasis [B, D_in, K], dact_x [B, D_in], params [5]
 // Outputs: dx [B, D_in]
 // Grid: (D_in, B, 1)

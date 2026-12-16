@@ -1,6 +1,6 @@
 // mlx_kans/metal/inference.metal
 // Vec4 Coalesced Universal Baked-LUT KAN Inference Kernel for Apple Silicon.
-// Each thread computes 4 output channels sharing x[b, d], idx, and frac -> 4x less index math!
+// Each thread computes 4 output channels sharing x[b, d], idx, and frac (4x less index math).
 // LUT layout: lut [D_in, L, D_out]
 
 // @kernel: lut_fwd_fused
