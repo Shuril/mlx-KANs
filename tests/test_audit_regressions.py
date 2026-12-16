@@ -602,7 +602,7 @@ class TestDeepAuditAndOptimizationRegressions:
             mx.eval(eb0)
             assert eb0.shape == (0, 3, 4)
 
-            # int32 eval_edges_batch & eval_edge_grid match float32 (no integer truncation!)
+            # int32 eval_edges_batch & eval_edge_grid match float32 (no integer truncation)
             ebi, ebf = layer.eval_edges_batch(xi), layer.eval_edges_batch(xf)
             egi, egf = layer.eval_edge_grid(ti), layer.eval_edge_grid(tf)
             mx.eval(ebi, ebf, egi, egf)

@@ -99,6 +99,8 @@ class KANAttention(nn.Module):
             mask = _ensure_mx(mask)
             if mask.ndim == 3:
                 mask = mask[:, None, :, :]
+            if mx.issubdtype(mask.dtype, mx.floating) and mask.dtype != q.dtype:
+                mask = mask.astype(q.dtype)
         attn_out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         attn_out = attn_out.transpose(0, 2, 1, 3).reshape(B, T, D)
         return self.o_proj(attn_out)
@@ -164,6 +166,8 @@ class KATBlock(nn.Module):
         x = _ensure_mx(x)
         if x.ndim != 3 or x.shape[-1] != self.d_model:
             raise ValueError(f"KATBlock expects [B, T, {self.d_model}], got shape {x.shape}.")
+        if not mx.issubdtype(x.dtype, mx.floating):
+            x = x.astype(mx.float32)
         if mask is not None and not isinstance(mask, str):
             mask = _ensure_mx(mask)
             if mask.ndim == 3:
@@ -172,6 +176,14 @@ class KATBlock(nn.Module):
         if isinstance(self.attn, KANAttention):
             x = x + self.attn(h, mask=mask)
         else:
-            x = x + self.attn(h, h, h, mask=mask)
+            attn_mask = mask
+            if (
+                attn_mask is not None
+                and not isinstance(attn_mask, str)
+                and mx.issubdtype(attn_mask.dtype, mx.floating)
+                and attn_mask.dtype != h.dtype
+            ):
+                attn_mask = attn_mask.astype(h.dtype)
+            x = x + self.attn(h, h, h, mask=attn_mask)
         x = x + self.ffn(self.norm2(x))
         return x

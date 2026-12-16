@@ -244,7 +244,7 @@ mlx_kans_status_t mlx_kans_metal_cheby_forward(
 
 /* 5. Apple Silicon AMX + ARM64 NEON Engine (Accelerate cblas_sgemm + NEON)
  * All weights use mlx_kans's canonical coalesced layout: [D_in, K, D_out]
- * and w_base [D_in, D_out] — zero-transpose sharing with Metal GPU! */
+ * and w_base [D_in, D_out] for zero-transpose sharing with Metal GPU. */
 
 /** B-Spline KAN forward via NEON sparse Cox-de Boor + Apple AMX cblas_sgemm. */
 mlx_kans_status_t mlx_kans_amx_bspline_forward(
@@ -348,7 +348,7 @@ mlx_kans_status_t mlx_kans_amx_rational_forward(
 );
 
 /** Universal Baked-LUT KAN forward via ARM64 NEON 4-wide vectorized lookup.
- * lut layout: [D_in, lut_size, D_out] (same canonical layout as Metal!)
+ * lut layout: [D_in, lut_size, D_out] (same canonical layout as Metal).
  * interp: 0 = piecewise-linear, 1 = Catmull-Rom cubic. */
 mlx_kans_status_t mlx_kans_amx_lut_forward(
     const float* x,

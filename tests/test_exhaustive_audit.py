@@ -57,9 +57,7 @@ ALL_LAYER_SPECS = [
 ]
 
 
-# ---------------------------------------------------------------------------
 # Pillar 1: Independent SciPy B-spline oracle + AMX/Metal/edges/LUT + VJP
-# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("k", [1, 2, 3, 4])
 @pytest.mark.parametrize("G", [2, 5])
 def test_bspline_basis_matches_scipy(k, G):
@@ -183,9 +181,7 @@ def test_param_and_input_vjp_matches_central_diff(name, kw):
             assert abs(ana - num) <= max(5e-3, 5e-2 * abs(num)), f"{name} {pname}{multi}: {ana} vs {num}"
 
 
-# ---------------------------------------------------------------------------
 # Pillar 2: Log-scale extreme magnitudes, narrow extend_grid, reg_loss entropy
-# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("scale", [1.0, 1e-10])
 def test_extend_grid_preserves_predictions_across_scales(scale):
     rng = np.random.default_rng(55)
@@ -243,9 +239,7 @@ def test_baked_lut_extreme_values_all_tail_widths(d_out):
                 np.testing.assert_allclose(out[:, c], expected, rtol=1e-6)
 
 
-# ---------------------------------------------------------------------------
 # Pillar 3 & 4: Composite modules grad liveness + float16/bfloat16 finiteness
-# ---------------------------------------------------------------------------
 def test_composite_modules_all_trainable_grads_live():
     rng = np.random.default_rng(99)
     modules = [

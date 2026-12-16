@@ -67,6 +67,8 @@ class KANConv2d(nn.Module):
         x = _ensure_mx(x)
         if x.ndim != 4 or x.shape[-1] != self.in_channels:
             raise ValueError(f"KANConv2d expects [N, H, W, {self.in_channels}], got shape {x.shape}.")
+        if not mx.issubdtype(x.dtype, mx.floating):
+            x = x.astype(mx.float32)
         N, H, W, _ = x.shape
         if H <= 0 or W <= 0:
             raise ValueError(f"KANConv2d requires H >= 1 and W >= 1, got shape {x.shape}.")
@@ -145,6 +147,8 @@ class KANConv1d(nn.Module):
         x = _ensure_mx(x)
         if x.ndim != 3 or x.shape[-1] != self.in_channels:
             raise ValueError(f"KANConv1d expects [N, L, {self.in_channels}], got shape {x.shape}.")
+        if not mx.issubdtype(x.dtype, mx.floating):
+            x = x.astype(mx.float32)
         N, L, _ = x.shape
         if L <= 0:
             raise ValueError(f"KANConv1d requires L >= 1, got shape {x.shape}.")

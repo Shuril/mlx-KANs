@@ -293,7 +293,7 @@ def test_layers_and_models_validation_and_base_branches():
         bs.extend_grid(4)
     with pytest.raises(ValueError):
         bs.extend_grid(6, x=mx.zeros((4, 5)))
-    bs.extend_grid(6)  # x=None branch!
+    bs.extend_grid(6)  # x=None branch
     assert bs.grid_size == 6
 
     # FastKANLayer invalid range / overflow

@@ -65,7 +65,7 @@ ext_modules = [
 
 setup(
     name="mlx-KANs",
-    version="0.1.1",
+    version="0.1.3",
     packages=find_packages(where="src"),
     package_dir={"": "src"},
     package_data={"mlx_kans": ["metal/*.metal", "py.typed"]},

@@ -1,6 +1,6 @@
 // mlx_kans/metal/fourier.metal
 // FourierKAN (Xu et al., 2024) kernels using hardware sincos + angle-addition
-// complex rotation recurrence (1 sincos call for ALL G harmonics!).
+// complex rotation recurrence (1 sincos call for all G harmonics).
 // Basis layout: [B, D_in, 2*G] -> [cos(x), ..., cos(Gx), sin(x), ..., sin(Gx)]
 // Weight layout: w_fourier [D_in, 2*G, D_out]
 
@@ -29,16 +29,32 @@
 
     float ck = c1;
     float sk = s1;
-    out_c[0] = T(ck);
-    out_s[0] = T(sk);
-
-    for (int k = 1; k < G; ++k) {
-        float next_c = metal::fma(ck, c1, -sk * s1);
-        float next_s = metal::fma(sk, c1, ck * s1);
-        ck = next_c;
-        sk = next_s;
-        out_c[k] = T(ck);
-        out_s[k] = T(sk);
+    if ((G_FREQ & 3) == 0) {
+        for (int k = 0; k < G_FREQ; k += 4) {
+            float c0 = ck, s0 = sk;
+            float nc = metal::fma(ck, c1, -sk * s1); float ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_1 = ck, s_1 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_2 = ck, s_2 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_3 = ck, s_3 = sk;
+            kan_store_f4(out_c + k, float4(c0, c_1, c_2, c_3));
+            kan_store_f4(out_s + k, float4(s0, s_1, s_2, s_3));
+            if (k + 4 < G_FREQ) {
+                nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            }
+        }
+    } else {
+        out_c[0] = T(ck);
+        out_s[0] = T(sk);
+        for (int k = 1; k < G; ++k) {
+            float next_c = metal::fma(ck, c1, -sk * s1);
+            float next_s = metal::fma(sk, c1, ck * s1);
+            ck = next_c;
+            sk = next_s;
+            out_c[k] = T(ck);
+            out_s[k] = T(sk);
+        }
     }
 }
 
@@ -47,14 +63,14 @@
 // Inputs: x [B, D_in], dbasis [B, D_in, 2*G]
 // Outputs: dx [B, D_in]
 // Grid: (D_in, B, 1)
-// Template: T
+// Template: T, G_FREQ
 {
     int d = int(thread_position_in_grid.x);
     int b = int(thread_position_in_grid.y);
     int B = x_shape[0];
     int D_in = x_shape[1];
-    int twoG = dbasis_shape[2];
-    int G = twoG >> 1;
+    int G = G_FREQ;
+    int twoG = 2 * G;
 
     if (d >= D_in || b >= B) return;
 
@@ -68,21 +84,42 @@
 
     float ck = c1;
     float sk = s1;
-    float acc = -float(dc[0]) * sk + float(ds[0]) * ck;
-
-    for (int k = 1; k < G; ++k) {
-        float next_c = metal::fma(ck, c1, -sk * s1);
-        float next_s = metal::fma(sk, c1, ck * s1);
-        ck = next_c;
-        sk = next_s;
-        float fk = float(k + 1);
-        acc = metal::fma(fk, (-float(dc[k]) * sk + float(ds[k]) * ck), acc);
+    float acc = 0.0f;
+    if ((G_FREQ & 3) == 0) {
+        for (int k = 0; k < G_FREQ; k += 4) {
+            float4 dcv = kan_load_f4(dc + k);
+            float4 dsv = kan_load_f4(ds + k);
+            float c0 = ck, s0 = sk;
+            float nc = metal::fma(ck, c1, -sk * s1); float ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_1 = ck, s_1 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_2 = ck, s_2 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_3 = ck, s_3 = sk;
+            float4 fv = float4(float(k + 1), float(k + 2), float(k + 3), float(k + 4));
+            float4 cv = float4(c0, c_1, c_2, c_3);
+            float4 sv = float4(s0, s_1, s_2, s_3);
+            acc += metal::dot(fv, dsv * cv - dcv * sv);
+            if (k + 4 < G_FREQ) {
+                nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            }
+        }
+    } else {
+        acc = -float(dc[0]) * sk + float(ds[0]) * ck;
+        for (int k = 1; k < G; ++k) {
+            float next_c = metal::fma(ck, c1, -sk * s1);
+            float next_s = metal::fma(sk, c1, ck * s1);
+            ck = next_c;
+            sk = next_s;
+            float fk = float(k + 1);
+            acc = metal::fma(fk, (-float(dc[k]) * sk + float(ds[k]) * ck), acc);
+        }
     }
     dx[bd] = T(acc);
 }
 
 // @kernel: fourier_basis_act_fwd
-// Fused Fourier basis [B, D_in, 2*G] + base activation act_x [B, D_in] in ONE kernel!
+// Fused Fourier basis [B, D_in, 2*G] + base activation act_x [B, D_in] in one kernel.
 // Inputs: x [B, D_in]
 // Outputs: basis [B, D_in, 2*G], act_x [B, D_in]
 // Grid: (D_in, B, 1)
@@ -109,32 +146,48 @@
 
     float ck = c1;
     float sk = s1;
-    out_c[0] = T(ck);
-    out_s[0] = T(sk);
-
-    for (int k = 1; k < G; ++k) {
-        float next_c = metal::fma(ck, c1, -sk * s1);
-        float next_s = metal::fma(sk, c1, ck * s1);
-        ck = next_c;
-        sk = next_s;
-        out_c[k] = T(ck);
-        out_s[k] = T(sk);
+    if ((G_FREQ & 3) == 0) {
+        for (int k = 0; k < G_FREQ; k += 4) {
+            float c0 = ck, s0 = sk;
+            float nc = metal::fma(ck, c1, -sk * s1); float ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_1 = ck, s_1 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_2 = ck, s_2 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_3 = ck, s_3 = sk;
+            kan_store_f4(out_c + k, float4(c0, c_1, c_2, c_3));
+            kan_store_f4(out_s + k, float4(s0, s_1, s_2, s_3));
+            if (k + 4 < G_FREQ) {
+                nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            }
+        }
+    } else {
+        out_c[0] = T(ck);
+        out_s[0] = T(sk);
+        for (int k = 1; k < G; ++k) {
+            float next_c = metal::fma(ck, c1, -sk * s1);
+            float next_s = metal::fma(sk, c1, ck * s1);
+            ck = next_c;
+            sk = next_s;
+            out_c[k] = T(ck);
+            out_s[k] = T(sk);
+        }
     }
 }
 
 // @kernel: fourier_basis_act_bwd_dx
-// Fused Fourier + base activation analytical dX in ONE kernel!
+// Fused Fourier + base activation analytical dX in one kernel.
 // Inputs: x [B, D_in], dbasis [B, D_in, 2*G], dact_x [B, D_in]
 // Outputs: dx [B, D_in]
 // Grid: (D_in, B, 1)
-// Template: T, ACT
+// Template: T, G_FREQ, ACT
 {
     int d = int(thread_position_in_grid.x);
     int b = int(thread_position_in_grid.y);
     int B = x_shape[0];
     int D_in = x_shape[1];
-    int twoG = dbasis_shape[2];
-    int G = twoG >> 1;
+    int G = G_FREQ;
+    int twoG = 2 * G;
 
     if (d >= D_in || b >= B) return;
 
@@ -148,21 +201,42 @@
 
     float ck = c1;
     float sk = s1;
-    float acc = metal::fma(float(dact_x[bd]), kan_base_act_deriv<ACT>(xv), -float(dc[0]) * sk + float(ds[0]) * ck);
-
-    for (int k = 1; k < G; ++k) {
-        float next_c = metal::fma(ck, c1, -sk * s1);
-        float next_s = metal::fma(sk, c1, ck * s1);
-        ck = next_c;
-        sk = next_s;
-        float fk = float(k + 1);
-        acc = metal::fma(fk, (-float(dc[k]) * sk + float(ds[k]) * ck), acc);
+    float acc = float(dact_x[bd]) * kan_base_act_deriv<ACT>(xv);
+    if ((G_FREQ & 3) == 0) {
+        for (int k = 0; k < G_FREQ; k += 4) {
+            float4 dcv = kan_load_f4(dc + k);
+            float4 dsv = kan_load_f4(ds + k);
+            float c0 = ck, s0 = sk;
+            float nc = metal::fma(ck, c1, -sk * s1); float ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_1 = ck, s_1 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_2 = ck, s_2 = sk;
+            nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            float c_3 = ck, s_3 = sk;
+            float4 fv = float4(float(k + 1), float(k + 2), float(k + 3), float(k + 4));
+            float4 cv = float4(c0, c_1, c_2, c_3);
+            float4 sv = float4(s0, s_1, s_2, s_3);
+            acc += metal::dot(fv, dsv * cv - dcv * sv);
+            if (k + 4 < G_FREQ) {
+                nc = metal::fma(ck, c1, -sk * s1); ns = metal::fma(sk, c1, ck * s1); ck = nc; sk = ns;
+            }
+        }
+    } else {
+        acc += -float(dc[0]) * sk + float(ds[0]) * ck;
+        for (int k = 1; k < G; ++k) {
+            float next_c = metal::fma(ck, c1, -sk * s1);
+            float next_s = metal::fma(sk, c1, ck * s1);
+            ck = next_c;
+            sk = next_s;
+            float fk = float(k + 1);
+            acc = metal::fma(fk, (-float(dc[k]) * sk + float(ds[k]) * ck), acc);
+        }
     }
     dx[bd] = T(acc);
 }
 
 // @kernel: fourier_fwd_fused
-// Vec4 4-output-per-thread zero-materialization fused forward (4x fewer sincos & rotations!)
+// Vec4 4-output-per-thread zero-materialization fused forward (4x fewer sincos and rotations).
 // Inputs: x [B, D_in], w_fourier [D_in, 2*G, D_out], w_base [D_in, D_out], bias [D_out]
 // Outputs: y [B, D_out]
 // Grid: ((D_out + 3) / 4, B, 1)

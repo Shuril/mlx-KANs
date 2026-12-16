@@ -3,12 +3,20 @@
  * ARM64 NEON with reusable thread-local scratch buffers.
  * Weight layout matches the Metal kernels ([D_in, K, D_out], w_base [D_in, D_out]). */
 
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include "mlx_kans.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 #if defined(__APPLE__) || defined(__unix__)
 #include <pthread.h>
@@ -79,6 +87,26 @@ static mlx_kans_tls_scratch_t* get_tls_scratch(void) {
 }
 #endif
 
+static void* aligned_alloc_64(size_t bytes) {
+#if defined(_WIN32)
+    return _aligned_malloc(bytes, 64);
+#else
+    void* ptr = NULL;
+    if (posix_memalign(&ptr, 64, bytes) != 0) {
+        return NULL;
+    }
+    return ptr;
+#endif
+}
+
+static void aligned_free_64(void* ptr) {
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
 static float* grow_aligned_buf(float** buf, size_t* cap, size_t count) {
     if (count > *cap) {
         const size_t max_elems = SIZE_MAX / sizeof(float);
@@ -89,11 +117,11 @@ static float* grow_aligned_buf(float** buf, size_t* cap, size_t count) {
         if (new_cap <= max_elems - (new_cap >> 1)) {
             new_cap += (new_cap >> 1);
         }
-        void* ptr = NULL;
-        if (posix_memalign(&ptr, 64, new_cap * sizeof(float)) != 0 || !ptr) {
+        void* ptr = aligned_alloc_64(new_cap * sizeof(float));
+        if (!ptr) {
             return NULL;
         }
-        free(*buf);
+        aligned_free_64(*buf);
         *buf = (float*)ptr;
         *cap = new_cap;
     }
@@ -352,7 +380,7 @@ static inline int32_t find_span_fast(const float* t, int32_t G, int32_t k, float
     if (x <= t[lo]) return lo;
     if (x >= t[hi + 1]) return hi;
     while (lo < hi) {
-        int32_t mid = (lo + hi + 1) >> 1;
+        int32_t mid = lo + ((hi - lo + 1) >> 1);
         if (x < t[mid]) hi = mid - 1;
         else lo = mid;
     }
@@ -531,7 +559,7 @@ mlx_kans_status_t mlx_kans_amx_bspline_forward(
     }
     const int32_t grid_stride = G + 2 * k + 1;
 
-    /* Sparse NEON direct accumulation fast path for small B (skips ~70-85% zero work!) */
+    /* Sparse NEON direct accumulation fast path for small B (skips ~70-85% zero work) */
     if (B <= 2 && K > k + 1) {
         float N[16], left[16], right[16];
         for (int32_t b = 0; b < B; ++b) {
@@ -845,9 +873,13 @@ static void amx_relukan_fill_rows(
             if (!(pos > min_pos && pos < max_pos)) {
                 continue;
             }
-            int32_t i0 = (int32_t)floorf(pos);
-            int32_t i_start = (i0 > 0) ? i0 : 0;
-            int32_t i_end = (i0 + k < K - 1) ? (i0 + k) : (K - 1);
+            int64_t i0 = (int64_t)floor((double)pos);
+            int64_t i_start64 = (i0 > 0) ? i0 : 0;
+            int64_t i_end64 = i0 + (int64_t)k;
+            if (i_end64 > (int64_t)(K - 1)) i_end64 = (int64_t)(K - 1);
+            if (i_start64 > i_end64) continue;
+            int32_t i_start = (int32_t)i_start64;
+            int32_t i_end = (int32_t)i_end64;
             float* dst = ob + (size_t)d * K;
             for (int32_t i = i_start; i <= i_end; ++i) {
                 float si = x_min + (float)(i - k) * h;
@@ -930,9 +962,13 @@ mlx_kans_status_t mlx_kans_amx_relukan_forward(
                 float xv = xb[d];
                 float pos = (xv - x_min) * inv_h;
                 if (!(pos > min_pos && pos < max_pos)) continue;
-                int32_t i0 = (int32_t)floorf(pos);
-                int32_t i_start = (i0 > 0) ? i0 : 0;
-                int32_t i_end = (i0 + k < K - 1) ? (i0 + k) : (K - 1);
+                int64_t i0 = (int64_t)floor((double)pos);
+                int64_t i_start64 = (i0 > 0) ? i0 : 0;
+                int64_t i_end64 = i0 + (int64_t)k;
+                if (i_end64 > (int64_t)(K - 1)) i_end64 = (int64_t)(K - 1);
+                if (i_start64 > i_end64) continue;
+                int32_t i_start = (int32_t)i_start64;
+                int32_t i_end = (int32_t)i_end64;
                 const float* w_d = w_relu + (size_t)d * K * D_out;
                 for (int32_t i = i_start; i <= i_end; ++i) {
                     float si = x_min + (float)(i - k) * h;
@@ -1969,6 +2005,7 @@ mlx_kans_status_t mlx_kans_amx_lut_forward(
     int32_t interp
 ) {
     if (!x || !lut || !y || B <= 0 || D_in <= 0 || D_out <= 0 || lut_size < 2 ||
+        lut_size > (1 << 24) + 1 ||
         !isfinite(x_min) || !isfinite(x_max) || !(x_max > x_min) ||
         (interp != 0 && interp != 1)) {
         return MLX_KANS_ERR_INVALID_ARG;

@@ -96,9 +96,9 @@ kernel void mlx_kans_bspline_fwd_direct(
     device const float* w_spl_o = w_spl + ulong(o) * ulong(p.D_in) * ulong(K);
     device const float* w_base_o = w_base + ulong(o) * ulong(p.D_in);
 
-    float N[8];
-    float left[8];
-    float right[8];
+    float N[16];
+    float left[16];
+    float right[16];
 
     for (int d = 0; d < p.D_in; ++d) {
         float xv = xb[d];
@@ -115,7 +115,7 @@ kernel void mlx_kans_bspline_fwd_direct(
             lo = hi;
         } else {
             while (lo < hi) {
-                int mid = (lo + hi + 1) >> 1;
+                int mid = lo + ((hi - lo + 1) >> 1);
                 if (xv < t[mid]) hi = mid - 1;
                 else lo = mid;
             }
@@ -364,15 +364,15 @@ mlx_kans_status_t mlx_kans_metal_compile_source(
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
 #if defined(__MAC_15_0)
             if (@available(macOS 15.0, *)) {
-                opts.mathMode = MTLMathModeFast;
+                opts.mathMode = MTLMathModeSafe;
             } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                opts.fastMathEnabled = YES;
+                opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
             }
 #else
-            opts.fastMathEnabled = YES;
+            opts.fastMathEnabled = NO;
 #endif
             NSError* error = nil;
             id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:opts error:&error];
@@ -433,7 +433,7 @@ mlx_kans_status_t mlx_kans_metal_bspline_forward(
     int32_t base_act
 ) {
     if (!x || !grid || !w_spl || !y || B <= 0 || D_in <= 0 || D_out <= 0 || G <= 0 ||
-        k < 1 || k > 7 || G > INT32_MAX - 2 * k - 1 ||
+        k < 1 || k > 15 || G > INT32_MAX - 2 * k - 1 ||
         base_act < 0 || base_act > MLX_KANS_ACT_IDENTITY) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
@@ -516,6 +516,7 @@ mlx_kans_status_t mlx_kans_metal_lut_forward(
     float x_max
 ) {
     if (!x || !lut || !y || B <= 0 || D_in <= 0 || D_out <= 0 || lut_size < 2 ||
+        lut_size > (1 << 24) + 1 ||
         !isfinite(x_min) || !isfinite(x_max) || !(x_max > x_min)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }

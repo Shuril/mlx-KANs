@@ -54,6 +54,8 @@ WAVELET_TYPE_MAP = {
 
 
 def _apply_base_act_mlx(x: mx.array, act_id: int) -> mx.array:
+    if x.size == 0:
+        return x
     if act_id == 1:
         neg_sat = x < -40.0
         pos_sat = x > 40.0
@@ -66,7 +68,7 @@ def _apply_base_act_mlx(x: mx.array, act_id: int) -> mx.array:
     if act_id == 3:
         return mx.tanh(x)
     if act_id == 4:
-        return nn.relu(x)
+        return mx.where(mx.isnan(x), x * x, nn.relu(x))
     if act_id == 5:
         return x
     return mx.zeros_like(x)
@@ -171,6 +173,8 @@ def _validate_f32_relu_range(x_min: float, x_max: float, G: int, k: int) -> None
 
 @lru_cache(maxsize=256)
 def _validate_f32_lut_range(x_min: float, x_max: float, L: int) -> None:
+    if L < 2 or L > (1 << 24) + 1:
+        raise ValueError(f"LUT size must be in [2, {(1 << 24) + 1}], got {L}.")
     lo, hi = float(x_min), float(x_max)
     if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
         raise ValueError(f"x_min ({x_min}) and x_max ({x_max}) must be finite with x_max > x_min.")
@@ -215,6 +219,8 @@ def _flatten_leading(x: mx.array | np.ndarray):
     if not mx.issubdtype(x.dtype, mx.floating):
         x = x.astype(mx.float32)
     orig_shape = x.shape
+    if orig_shape[-1] < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {orig_shape[-1]}.")
     if x.ndim == 2:
         return x, orig_shape
     return x.reshape(-1, orig_shape[-1]), orig_shape
@@ -622,7 +628,7 @@ def _make_rbf_fused_op(mode_id: int, act_id: int, has_bias: bool, per_in: bool, 
 
     @_op.vjp
     def _vjp(primals, cotangent, output):
-        x, centers, inv_scale, w_rbf, w_base, bias = primals
+        x, _centers, _inv_scale, w_rbf, _w_base, _bias = primals
         # Delegate backward through exact basis op
         B, D_in = x.shape
         G = w_rbf.shape[1]
@@ -731,7 +737,7 @@ def _make_relukan_fused_op(k: int, K: int, act_id: int, has_bias: bool):
 
     @_op.vjp
     def _vjp(primals, cotangent, output):
-        x, w_relu, w_base, bias, params = primals
+        x, w_relu, _w_base, _bias, _params = primals
         B, D_in = x.shape
         D_out = w_relu.shape[2]
 
@@ -981,7 +987,7 @@ def _make_poly_fused_op(poly_id: int, normalize: int, act_id: int, has_bias: boo
 
     @_op.vjp
     def _vjp(primals, cotangent, output):
-        x, w_poly, w_base, bias, params = primals
+        x, w_poly, _w_base, _bias, _params = primals
         B, D_in = x.shape
         D_out = w_poly.shape[2]
 
@@ -1088,7 +1094,7 @@ def _make_fourier_basis_op(G: int):
         B, D_in = x.shape
         dx = k_bwd(
             inputs=[x, cotangent],
-            template=[("T", x.dtype)],
+            template=[("T", x.dtype), ("G_FREQ", G)],
             grid=(D_in, B, 1),
             threadgroup=choose_tg_2d(D_in, B),
             output_shapes=[(B, D_in)],
@@ -1125,7 +1131,7 @@ def _make_fourier_basis_act_op(G: int, act_id: int):
         B, D_in = x.shape
         dx = k_bwd(
             inputs=[x, dbasis, dact_x],
-            template=[("T", x.dtype), ("ACT", act_id)],
+            template=[("T", x.dtype), ("G_FREQ", G), ("ACT", act_id)],
             grid=(D_in, B, 1),
             threadgroup=choose_tg_2d(D_in, B),
             output_shapes=[(B, D_in)],
@@ -1162,7 +1168,7 @@ def _make_fourier_fused_op(G: int, act_id: int, has_bias: bool):
 
     @_op.vjp
     def _vjp(primals, cotangent, output):
-        x, w_fourier, w_base, bias = primals
+        x, w_fourier, _w_base, _bias = primals
         B, D_in = x.shape
         D_out = w_fourier.shape[2]
 

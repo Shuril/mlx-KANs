@@ -8,7 +8,7 @@
 // Parameters: a [G, M+1], b [G, N].
 
 // @kernel: rational_fwd
-// Vec4 4-feature-per-thread Horner Safe Pade Rational forward (shares group coeffs across 4 features!)
+// Vec4 4-feature-per-thread Horner Safe Pade Rational forward (shares group coeffs across 4 features).
 // Inputs: x [B, D], a [G, M+1], b [G, N]
 // Outputs: y [B, D]
 // Grid: ((D + 3) / 4, B, 1)
@@ -164,7 +164,7 @@
 }
 
 // @kernel: rational_bwd_ab
-// SIMD-reduced atomic chunk reduction for dA [G, M+1] and dB [G, N] (32x less atomic traffic!)
+// SIMD-reduced atomic chunk reduction for dA [G, M+1] and dB [G, N] (32x less atomic traffic).
 // Inputs: x [B, D], a [G, M+1], b [G, N], dy [B, D]
 // Outputs: da [G, M+1] (atomic float), db [G, N] (atomic float)
 // Grid: (D, num_chunks, 1)

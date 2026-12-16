@@ -1,0 +1,62 @@
+name: CI (C99 & CPU Verification)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-cpu:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install "mlx[cpu]>=0.20.0" "numpy>=1.24.0" "pytest>=8.0" hypothesis
+
+      - name: Build and install mlx-KANs C99 extension
+        run: pip install --no-build-isolation --no-deps -e .
+
+      - name: Syntax-check all Python modules
+        run: python -m compileall -q src tests examples
+
+      - name: Run C99 and CPU unit tests
+        run: |
+          pytest tests/test_native_c.py -k "symbolic or neon" -v
+          python - <<'EOF'
+          import numpy as np
+          from mlx_kans import native
+
+          # 1. C99 B-spline basis evaluation
+          x = np.linspace(-1.0, 1.0, 32, dtype=np.float32).reshape(8, 4)
+          h = 2.0 / 6
+          knots = np.linspace(-1.0 - 3 * h, 1.0 + 3 * h, 13, dtype=np.float32)
+          grid = np.broadcast_to(knots[None, :], (4, 13)).copy()
+          basis = native.bspline_basis_cpu(x, grid, G=6, k=3)
+          assert basis.shape == (8, 4, 9) and np.all(np.isfinite(basis))
+          np.testing.assert_allclose(basis.sum(axis=-1), 1.0, rtol=1e-5, atol=1e-5)
+
+          # 2. C99 adaptive grid + double-precision Cholesky least squares
+          new_grid = np.asarray(native.compute_adaptive_grid(x, G=8, k=3, grid_eps=0.05, margin=0.01))
+          assert new_grid.shape == (4, 15) and np.all(np.isfinite(new_grid))
+          y_spline = (np.sin(np.pi * x)[:, :, None] * np.ones((1, 1, 3), dtype=np.float32)).astype(np.float32)
+          coeffs = np.asarray(native.fit_bspline_coeffs(x, y_spline, new_grid, G_new=8, k=3, ridge_lambda=1e-4))
+          assert np.all(np.isfinite(coeffs))
+
+          # 3. C99 CPU forward pass
+          w_spl = np.zeros((4, 11, 3), dtype=np.float32)
+          w_base = np.zeros((4, 3), dtype=np.float32)
+          out = native.amx_bspline_forward(x, new_grid, w_spl, w_base, None, G=8, k=3, base_act="silu")
+          assert out.shape == (8, 3) and np.all(np.isfinite(out))
+          print("All C99 CPU kernel checks passed.")
+          EOF

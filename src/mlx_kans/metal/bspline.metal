@@ -180,9 +180,16 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
         float N[K_DEG + 1];
         bspline_eval_nonzero<K_DEG>(t, s, xv, N);
         int base = s - K_DEG;
-        for (int c = 0; c < base; ++c) out[c] = T(0.0f);
-        for (int j = 0; j <= K_DEG; ++j) out[base + j] = T(N[j]);
-        for (int c = base + K_DEG + 1; c < K; ++c) out[c] = T(0.0f);
+        if ((K & 3) == 0) {
+            for (int c = 0; c < K; c += 4) kan_store_f4(out + c, float4(0.0f));
+            for (int j = 0; j <= K_DEG; ++j) out[base + j] = T(N[j]);
+        } else {
+            for (int c = 0; c < base; ++c) out[c] = T(0.0f);
+            for (int j = 0; j <= K_DEG; ++j) out[base + j] = T(N[j]);
+            for (int c = base + K_DEG + 1; c < K; ++c) out[c] = T(0.0f);
+        }
+    } else if ((K & 3) == 0) {
+        for (int c = 0; c < K; c += 4) kan_store_f4(out + c, float4(0.0f));
     } else {
         for (int c = 0; c < K; ++c) out[c] = T(0.0f);
     }
@@ -224,7 +231,7 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
 }
 
 // @kernel: bspline_basis_act_fwd
-// Fused sparse B-spline basis [B, D_in, K] + base activation act_x [B, D_in] in ONE kernel!
+// Fused sparse B-spline basis [B, D_in, K] + base activation act_x [B, D_in] in one kernel.
 // Inputs: x [B, D_in], grid [D_in, G+2k+1]
 // Outputs: basis [B, D_in, K], act_x [B, D_in]
 // Grid: (D_in, B, 1)
@@ -251,16 +258,23 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
         float N[K_DEG + 1];
         bspline_eval_nonzero<K_DEG>(t, s, xv, N);
         int base = s - K_DEG;
-        for (int c = 0; c < base; ++c) out[c] = T(0.0f);
-        for (int j = 0; j <= K_DEG; ++j) out[base + j] = T(N[j]);
-        for (int c = base + K_DEG + 1; c < K; ++c) out[c] = T(0.0f);
+        if ((K & 3) == 0) {
+            for (int c = 0; c < K; c += 4) kan_store_f4(out + c, float4(0.0f));
+            for (int j = 0; j <= K_DEG; ++j) out[base + j] = T(N[j]);
+        } else {
+            for (int c = 0; c < base; ++c) out[c] = T(0.0f);
+            for (int j = 0; j <= K_DEG; ++j) out[base + j] = T(N[j]);
+            for (int c = base + K_DEG + 1; c < K; ++c) out[c] = T(0.0f);
+        }
+    } else if ((K & 3) == 0) {
+        for (int c = 0; c < K; c += 4) kan_store_f4(out + c, float4(0.0f));
     } else {
         for (int c = 0; c < K; ++c) out[c] = T(0.0f);
     }
 }
 
 // @kernel: bspline_basis_act_bwd_dx
-// Fused sparse B-spline + base activation analytical dX in ONE kernel!
+// Fused sparse B-spline + base activation analytical dX in one kernel.
 // Inputs: x [B, D_in], grid [D_in, G+2k+1], dbasis [B, D_in, K], dact_x [B, D_in]
 // Outputs: dx [B, D_in]
 // Grid: (D_in, B, 1)
@@ -294,7 +308,7 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
 }
 
 // @kernel: bspline_fwd_fused
-// 4-output-per-thread vectorized fused sparse forward (optimal for inference & small B!)
+// 4-output-per-thread vectorized fused sparse forward (for inference and small B).
 // Inputs: x [B, D_in], grid [D_in, G+2k+1], w_spl [D_in, K, D_out], w_base [D_in, D_out], bias [D_out]
 // Outputs: y [B, D_out]
 // Grid: ((D_out + 3) / 4, B, 1)
@@ -402,7 +416,7 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
 }
 
 // @kernel: bspline_bwd_dx
-// SIMD-cooperative exact analytical dX kernel (32 lanes per (b, d), zero atomics!)
+// SIMD-cooperative exact analytical dX kernel (32 lanes per (b, d), no atomics).
 // Inputs: x [B, D_in], grid [D_in, G+2k+1], w_spl [D_in, K, D_out], w_base [D_in, D_out], dy [B, D_out]
 // Outputs: dx [B, D_in]
 // Grid: (32 * D_in, B, 1), Threadgroup: (32, tg_y, 1)

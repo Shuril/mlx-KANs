@@ -32,7 +32,7 @@ static void raise_status_error(mlx_kans_status_t st, const char* fn) {
 }
 
 static int is_native_f32_format(const char* fmt) {
-    if (fmt == NULL) return 1;
+    if (fmt == NULL) return 0;
     if (strcmp(fmt, "f") == 0 || strcmp(fmt, "@f") == 0 || strcmp(fmt, "=f") == 0) {
         return 1;
     }
@@ -458,8 +458,8 @@ static PyObject* py_lut_eval_cpu(PyObject* self, PyObject* args) {
             &ox, &olut, &obias, &oy, &B, &D_in, &D_out, &lut_size, &x_min, &x_max)) {
         return NULL;
     }
-    if (lut_size < 2) {
-        PyErr_SetString(PyExc_ValueError, "lut_eval_cpu: lut_size must be >= 2");
+    if (lut_size < 2 || lut_size > (1 << 24) + 1) {
+        PyErr_SetString(PyExc_ValueError, "lut_eval_cpu: lut_size must be in [2, 16777217]");
         return NULL;
     }
     size_t x_n, lut_n, y_n;
@@ -551,7 +551,7 @@ static PyObject* py_metal_bspline_forward(PyObject* self, PyObject* args) {
             &ox, &og, &ows, &owb, &ob, &oy, &B, &D_in, &D_out, &G, &k, &base_act)) {
         return NULL;
     }
-    if (B <= 0 || D_in <= 0 || D_out <= 0 || G <= 0 || k < 1 || k > 7 ||
+    if (B <= 0 || D_in <= 0 || D_out <= 0 || G <= 0 || k < 1 || k > 15 ||
         G > INT_MAX - 2 * k - 1) {
         PyErr_SetString(PyExc_ValueError, "metal_bspline_forward: invalid dimensions or spline order");
         return NULL;
@@ -639,8 +639,8 @@ static PyObject* py_metal_lut_forward(PyObject* self, PyObject* args) {
             &ox, &olut, &obias, &oy, &B, &D_in, &D_out, &lut_size, &x_min, &x_max)) {
         return NULL;
     }
-    if (lut_size < 2) {
-        PyErr_SetString(PyExc_ValueError, "metal_lut_forward: lut_size must be >= 2");
+    if (lut_size < 2 || lut_size > (1 << 24) + 1) {
+        PyErr_SetString(PyExc_ValueError, "metal_lut_forward: lut_size must be in [2, 16777217]");
         return NULL;
     }
     size_t x_n, lut_n, y_n;
@@ -1205,8 +1205,8 @@ static PyObject* py_amx_lut_forward(PyObject* self, PyObject* args) {
             &B, &D_in, &D_out, &lut_size, &x_min, &x_max, &interp)) {
         return NULL;
     }
-    if (lut_size < 2) {
-        PyErr_SetString(PyExc_ValueError, "amx_lut_forward: lut_size must be >= 2");
+    if (lut_size < 2 || lut_size > (1 << 24) + 1) {
+        PyErr_SetString(PyExc_ValueError, "amx_lut_forward: lut_size must be in [2, 16777217]");
         return NULL;
     }
     size_t x_n, lut_n, y_n;

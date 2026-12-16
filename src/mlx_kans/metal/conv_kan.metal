@@ -53,7 +53,7 @@
 // @kernel: col2im_2d_nhwc
 // Inputs: dcols [N * H_out * W_out, KH * KW * C], cfg [14]: [H, W, H_out, W_out, KH, KW, sh, sw, ph, pw, dh, dw, N, C]
 // Outputs: dx [N, H, W, C]
-// Grid: (C, H * W, N) — Gather formulation: ZERO atomics, 100% deterministic!
+// Grid: (C, H * W, N). Gather formulation: no atomics, deterministic.
 // Template: T
 {
     int c = int(thread_position_in_grid.x);
@@ -140,7 +140,7 @@
 // @kernel: col2im_1d_nlc
 // Inputs: dcols [N * L_out, K * C], cfg [8]: [L, L_out, K, stride, pad, dilation, N, C]
 // Outputs: dx [N, L, C]
-// Grid: (C, L, N) — Gather formulation: ZERO atomics!
+// Grid: (C, L, N). Gather formulation: no atomics.
 // Template: T
 {
     int c = int(thread_position_in_grid.x);

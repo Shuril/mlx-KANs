@@ -1,6 +1,6 @@
 // mlx_kans/metal/polynomial.metal
-// ZERO-SPILL Register-Streaming Orthogonal & Classical Polynomial KAN Kernels!
-// Every 3-term recurrence uses ONLY 3 scalar registers (p0, p1, pn) — NO arrays!
+// Register-streaming orthogonal and classical polynomial KAN kernels.
+// Each 3-term recurrence uses 3 scalar registers (p0, p1, pn) with no local arrays.
 // POLY_TYPE template:
 //   0 = Chebyshev 1st kind T_n(tanh(x))
 //   1 = Chebyshev 2nd kind U_n(tanh(x))
@@ -352,7 +352,7 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
 }
 
 // @kernel: poly_basis_bwd_dx
-// ZERO-SPILL on-the-fly streaming exact analytical derivative dX from dBasis [B, D_in, K]!
+// On-the-fly register-streaming analytical derivative dX from dBasis [B, D_in, K].
 // Inputs: x [B, D_in], dbasis [B, D_in, K], params [3]
 // Outputs: dx [B, D_in]
 // Grid: (D_in, B, 1)
@@ -389,7 +389,7 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
 }
 
 // @kernel: poly_fwd_fused
-// Vec4 4-output-per-thread streaming fused forward without basis materialization (4x fewer recurrences!)
+// Vec4 4-output-per-thread streaming fused forward without basis materialization (4x fewer recurrences).
 // Inputs: x [B, D_in], w_poly [D_in, K, D_out], w_base [D_in, D_out], bias [D_out], params [3]
 // Outputs: y [B, D_out]
 // Grid: ((D_out + 3) / 4, B, 1)
