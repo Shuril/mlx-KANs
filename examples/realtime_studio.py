@@ -20,10 +20,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import queue
+import sys
 import threading
 import time
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 import webbrowser
 
 import mlx.core as mx
@@ -126,6 +127,75 @@ def build_kan(widths: list[int], variant: str, grid_size: int) -> KAN:
     return KAN(widths, variant="bspline", grid_size=grid_size, spline_order=3)
 
 
+_VALID_ACTIONS = {"toggle", "reset", "config", "extend_grid"}
+_VALID_MODES = {"1d", "2d", "speed"}
+_VALID_VARIANTS = {"bspline", "fast", "faster", "relu", "cheby1", "legendre", "fourier", "wav"}
+_VALID_FUNCS = {"chirp", "step", "peaks", "sin_poly"}
+_VALID_DATASETS = {"spirals", "circles", "checker"}
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats with None and copy containers."""
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        return v if math.isfinite(v) else None
+    if isinstance(obj, (int, np.integer)) and not isinstance(obj, bool):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _validate_cmd(cmd: Any) -> Dict[str, Any]:
+    """Validate incoming POST /api/cmd payload; raises ValueError on invalid input."""
+    if not isinstance(cmd, dict):
+        raise ValueError("Command payload must be a JSON object.")
+    action = cmd.get("action")
+    if not isinstance(action, str) or action not in _VALID_ACTIONS:
+        raise ValueError(f"Invalid action: {action!r}")
+    out: Dict[str, Any] = {"action": action}
+    if action != "config":
+        return out
+    if "mode" in cmd:
+        if not isinstance(cmd["mode"], str) or cmd["mode"] not in _VALID_MODES:
+            raise ValueError(f"Invalid mode: {cmd['mode']!r}")
+        out["mode"] = cmd["mode"]
+    if "variant" in cmd:
+        if not isinstance(cmd["variant"], str) or cmd["variant"] not in _VALID_VARIANTS:
+            raise ValueError(f"Invalid variant: {cmd['variant']!r}")
+        out["variant"] = cmd["variant"]
+    if "func_name" in cmd:
+        if not isinstance(cmd["func_name"], str) or cmd["func_name"] not in _VALID_FUNCS:
+            raise ValueError(f"Invalid func_name: {cmd['func_name']!r}")
+        out["func_name"] = cmd["func_name"]
+    if "ds_name" in cmd:
+        if not isinstance(cmd["ds_name"], str) or cmd["ds_name"] not in _VALID_DATASETS:
+            raise ValueError(f"Invalid ds_name: {cmd['ds_name']!r}")
+        out["ds_name"] = cmd["ds_name"]
+    if "grid_size" in cmd:
+        gs = cmd["grid_size"]
+        if isinstance(gs, bool) or not isinstance(gs, int) or not (1 <= gs <= 64):
+            raise ValueError(f"grid_size must be an int in [1, 64], got {gs!r}")
+        out["grid_size"] = gs
+    if "lr" in cmd:
+        lr = cmd["lr"]
+        if isinstance(lr, bool) or not isinstance(lr, (int, float)) or not (math.isfinite(float(lr)) and float(lr) > 0.0):
+            raise ValueError(f"lr must be a finite positive number, got {lr!r}")
+        out["lr"] = float(lr)
+    if "speed_batch" in cmd:
+        sb = cmd["speed_batch"]
+        if isinstance(sb, bool) or not isinstance(sb, int) or not (1 <= sb <= 4096):
+            raise ValueError(f"speed_batch must be an int in [1, 4096], got {sb!r}")
+        out["speed_batch"] = sb
+    if "reinit" in cmd:
+        if not isinstance(cmd["reinit"], bool):
+            raise ValueError(f"reinit must be a bool, got {cmd['reinit']!r}")
+        out["reinit"] = cmd["reinit"]
+    return out
+
+
 class RealtimeEngine:
     """Единый поток MLX (потокобезопасно для Metal), транслирующий кадры состояния в SSE."""
 
@@ -133,6 +203,7 @@ class RealtimeEngine:
         self.cmd_q: "queue.Queue[dict]" = queue.Queue()
         self.lock = threading.Lock()
         self.latest_frame: Optional[dict] = None
+        self.latest_frame_json: Optional[bytes] = None
         self.frame_seq = 0
         self.frame_cond = threading.Condition(self.lock)
         self.stop_event = threading.Event()
@@ -156,10 +227,12 @@ class RealtimeEngine:
         self.cmd_q.put(cmd)
 
     def _publish(self, payload: dict) -> None:
+        clean = _sanitize_json(payload)
         with self.frame_cond:
             self.frame_seq += 1
-            payload["seq"] = self.frame_seq
-            self.latest_frame = payload
+            clean["seq"] = self.frame_seq
+            self.latest_frame = clean
+            self.latest_frame_json = json.dumps(clean, allow_nan=False).encode("utf-8")
             self.frame_cond.notify_all()
 
     def _init_1d(self) -> None:
@@ -291,9 +364,9 @@ class RealtimeEngine:
             "y_mlp": [round(float(v), 4) for v in pm_np],
             "mse_kan": mse_k,
             "mse_mlp": mse_m,
-            "hist_kan": self.hist_k1,
-            "hist_mlp": self.hist_m1,
-            "grid_events": self.grid_events,
+            "hist_kan": list(self.hist_k1),
+            "hist_mlp": list(self.hist_m1),
+            "grid_events": list(self.grid_events),
             "kan_params": self.k1_params,
             "mlp_params": self.m1_params,
             "kan_step_ms": round(self.k1_time_ms, 2),
@@ -339,8 +412,8 @@ class RealtimeEngine:
             "pts_c": [int(v) for v in self.y2_np],
             "acc_kan": acc_k,
             "acc_mlp": acc_m,
-            "hist_kan": self.hist_k2_acc,
-            "hist_mlp": self.hist_m2_acc,
+            "hist_kan": list(self.hist_k2_acc),
+            "hist_mlp": list(self.hist_m2_acc),
             "kan_params": self.k2_params,
             "mlp_params": self.m2_params,
         })
@@ -383,70 +456,82 @@ class RealtimeEngine:
             "running": self.running,
             "device": self.device_info["device_name"],
             "batch": B,
-            "current": sample,
-            "history": self.sp_hist,
+            "current": dict(sample),
+            "history": [dict(s) for s in self.sp_hist],
         })
 
     def _process_cmds(self) -> None:
         while not self.cmd_q.empty():
-            cmd = self.cmd_q.get_nowait()
-            action = cmd.get("action")
-            if action == "toggle":
-                self.running = not self.running
-                if not self.running and self.latest_frame is not None:
-                    self._publish({**self.latest_frame, "running": False})
-            elif action == "reset":
-                if self.mode == "1d":
-                    self._init_1d()
-                elif self.mode == "2d":
-                    self._init_2d()
-                else:
-                    self._init_speed()
-            elif action == "config":
-                new_mode = cmd.get("mode", self.mode)
-                self.variant = cmd.get("variant", self.variant)
-                self.grid_size = int(cmd.get("grid_size", self.grid_size))
-                self.lr = float(cmd.get("lr", self.lr))
-                self.func_name = cmd.get("func_name", self.func_name)
-                self.ds_name = cmd.get("ds_name", self.ds_name)
-                self.speed_batch = int(cmd.get("speed_batch", self.speed_batch))
-                mode_changed = new_mode != self.mode
-                self.mode = new_mode
-                if cmd.get("reinit", True) or mode_changed:
+            raw_cmd = self.cmd_q.get_nowait()
+            try:
+                cmd = _validate_cmd(raw_cmd)
+                action = cmd["action"]
+                if action == "toggle":
+                    self.running = not self.running
+                    if not self.running:
+                        with self.frame_cond:
+                            frame_copy = dict(self.latest_frame) if self.latest_frame is not None else None
+                        if frame_copy is not None:
+                            frame_copy["running"] = False
+                            self._publish(frame_copy)
+                elif action == "reset":
                     if self.mode == "1d":
                         self._init_1d()
                     elif self.mode == "2d":
                         self._init_2d()
                     else:
-                        if not hasattr(self, "sp_kan"):
-                            self._init_speed()
-            elif action == "extend_grid":
-                if self.mode == "1d" and isinstance(self.kan1.layers[0], BSplineKANLayer):
-                    new_g = min(24, self.grid_size + 4)
-                    if new_g > self.grid_size:
-                        self.kan1.extend_grid(new_grid_size=new_g, x=self.x1_tr)
-                        self.grid_size = new_g
-                        self.k1_params = count_params(self.kan1)
-                        self.opt_k1 = optim.AdamW(learning_rate=self.lr * 0.45)
-                        self.grid_events.append(max(0, len(self.hist_k1) - 1))
+                        self._init_speed()
+                elif action == "config":
+                    new_mode = cmd.get("mode", self.mode)
+                    self.variant = cmd.get("variant", self.variant)
+                    self.grid_size = int(cmd.get("grid_size", self.grid_size))
+                    self.lr = float(cmd.get("lr", self.lr))
+                    self.func_name = cmd.get("func_name", self.func_name)
+                    self.ds_name = cmd.get("ds_name", self.ds_name)
+                    self.speed_batch = int(cmd.get("speed_batch", self.speed_batch))
+                    mode_changed = new_mode != self.mode
+                    self.mode = new_mode
+                    if cmd.get("reinit", True) or mode_changed:
+                        if self.mode == "1d":
+                            self._init_1d()
+                        elif self.mode == "2d":
+                            self._init_2d()
+                        else:
+                            if not hasattr(self, "sp_kan"):
+                                self._init_speed()
+                elif action == "extend_grid":
+                    if self.mode == "1d" and isinstance(self.kan1.layers[0], BSplineKANLayer):
+                        new_g = min(24, self.grid_size + 4)
+                        if new_g > self.grid_size:
+                            self.kan1.extend_grid(new_grid_size=new_g, x=self.x1_tr)
+                            self.grid_size = new_g
+                            self.k1_params = count_params(self.kan1)
+                            self.opt_k1 = optim.AdamW(learning_rate=self.lr * 0.45)
+                            self.grid_events.append(max(0, len(self.hist_k1) - 1))
+            except Exception as exc:
+                print(f"[realtime_studio] command error: {exc}", file=sys.stderr)
 
     def _run_loop(self) -> None:
         self._init_1d()
         self._init_speed()
         while not self.stop_event.is_set():
-            self._process_cmds()
-            if not self.running:
-                time.sleep(0.05)
-                continue
-            if self.mode == "1d":
-                self._step_1d()
-                time.sleep(0.025)
-            elif self.mode == "2d":
-                self._step_2d()
-                time.sleep(0.03)
-            else:
-                self._step_speed()
-                time.sleep(0.15)
+            try:
+                self._process_cmds()
+                if not self.running:
+                    time.sleep(0.05)
+                    continue
+                if self.mode == "1d":
+                    self._step_1d()
+                    time.sleep(0.025)
+                elif self.mode == "2d":
+                    self._step_2d()
+                    time.sleep(0.03)
+                else:
+                    self._step_speed()
+                    time.sleep(0.15)
+            except Exception as exc:
+                print(f"[realtime_studio] loop error: {exc}", file=sys.stderr)
+                time.sleep(0.1)
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -661,12 +746,17 @@ function onBatchSlider(idx) {
   applyConfig(false);
 }
 
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const fmtExp = (v, d = 2) => isNum(v) ? v.toExponential(d) : "N/A";
+const fmtFix = (v, d = 3) => isNum(v) ? v.toFixed(d) : "N/A";
+const fmtPct = (v, d = 1) => isNum(v) ? (v * 100).toFixed(d) + "%" : "N/A";
+
 function draw1D(d) {
   document.getElementById("m1Step").textContent = d.step;
-  document.getElementById("m1KanMse").textContent = d.mse_kan.toExponential(2);
-  document.getElementById("m1MlpMse").textContent = d.mse_mlp.toExponential(2);
+  document.getElementById("m1KanMse").textContent = fmtExp(d.mse_kan, 2);
+  document.getElementById("m1MlpMse").textContent = fmtExp(d.mse_mlp, 2);
   document.getElementById("m1Params").textContent = `${d.kan_params} / ${d.mlp_params}`;
-  document.getElementById("m1GridTag").textContent = `${d.variant.toUpperCase()} | G=${d.grid_size} | ${d.kan_step_ms}ms vs ${d.mlp_step_ms}ms`;
+  document.getElementById("m1GridTag").textContent = `${d.variant.toUpperCase()} | G=${d.grid_size} | ${fmtFix(d.kan_step_ms, 2)}ms vs ${fmtFix(d.mlp_step_ms, 2)}ms`;
   document.getElementById("btnExtend").disabled = (d.variant !== "bspline");
 
   // 1. График функции
@@ -680,17 +770,21 @@ function draw1D(d) {
     const y = pad + (H - 2*pad) * i / 4;
     ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - pad, y); ctx.stroke();
   }
-  const allY = d.y_true;
-  let ymin = Math.min(...allY) - 0.35, ymax = Math.max(...allY) + 0.35;
+  const allY = (d.y_true || []).filter(isNum);
+  let ymin = (allY.length ? Math.min(...allY) : -1) - 0.35;
+  let ymax = (allY.length ? Math.max(...allY) : 1) + 0.35;
+  if (!(ymax > ymin)) { ymin = -1; ymax = 1; }
   const mapX = (x) => pad + (x + 1) * 0.5 * (W - 2*pad);
   const mapY = (y) => H - pad - ((y - ymin) / (ymax - ymin)) * (H - 2*pad);
 
   function plotCurve(ys, color, lw, dash=[]) {
     ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.setLineDash(dash);
     ctx.beginPath();
+    let started = false;
     for (let i = 0; i < ys.length; i++) {
+      if (!isNum(d.x[i]) || !isNum(ys[i])) { started = false; continue; }
       const px = mapX(d.x[i]), py = mapY(ys[i]);
-      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      if (!started) { ctx.moveTo(px, py); started = true; } else { ctx.lineTo(px, py); }
     }
     ctx.stroke(); ctx.restore();
   }
@@ -703,9 +797,10 @@ function draw1D(d) {
   const cL = cvL.getContext("2d");
   const WL = cvL.width, HL = cvL.height;
   cL.clearRect(0, 0, WL, HL);
-  const hk = d.hist_kan, hm = d.hist_mlp;
-  if (hk.length > 1) {
-    const logs = hk.concat(hm).map(v => Math.log10(Math.max(v, 1e-7)));
+  const hk = d.hist_kan || [], hm = d.hist_mlp || [];
+  const finiteHist = hk.concat(hm).filter(isNum);
+  if (hk.length > 1 && finiteHist.length > 0) {
+    const logs = finiteHist.map(v => Math.log10(Math.max(v, 1e-7)));
     const lmin = Math.min(...logs) - 0.2, lmax = Math.max(...logs) + 0.2;
     const lx = (i) => pad + (i / Math.max(1, hk.length - 1)) * (WL - 2*pad);
     const ly = (v) => HL - pad - ((Math.log10(Math.max(v, 1e-7)) - lmin) / (lmax - lmin)) * (HL - 2*pad);
@@ -725,7 +820,12 @@ function draw1D(d) {
     }
     const drawH = (arr, col) => {
       cL.strokeStyle = col; cL.lineWidth = 2.4; cL.beginPath();
-      arr.forEach((v, i) => { const x = lx(i), y = ly(v); i === 0 ? cL.moveTo(x, y) : cL.lineTo(x, y); });
+      let started = false;
+      arr.forEach((v, i) => {
+        if (!isNum(v)) { started = false; return; }
+        const x = lx(i), y = ly(v);
+        if (!started) { cL.moveTo(x, y); started = true; } else { cL.lineTo(x, y); }
+      });
       cL.stroke();
     };
     drawH(hm, "#ffa657");
@@ -738,13 +838,17 @@ function draw1D(d) {
     const ectx = ec.getContext("2d");
     const ew = ec.width, eh = ec.height;
     ectx.clearRect(0, 0, ew, eh);
-    const mn = Math.min(...vals), mxv = Math.max(...vals);
+    const fin = (vals || []).filter(isNum);
+    if (!fin.length) return;
+    const mn = Math.min(...fin), mxv = Math.max(...fin);
     const span = Math.max(1e-4, mxv - mn);
     ectx.strokeStyle = "#3fb950"; ectx.lineWidth = 2; ectx.beginPath();
+    let started = false;
     vals.forEach((v, i) => {
-      const x = 6 + (i / (vals.length - 1)) * (ew - 12);
+      if (!isNum(v)) { started = false; return; }
+      const x = 6 + (i / Math.max(1, vals.length - 1)) * (ew - 12);
       const y = eh - 8 - ((v - mn) / span) * (eh - 16);
-      i === 0 ? ectx.moveTo(x, y) : ectx.lineTo(x, y);
+      if (!started) { ectx.moveTo(x, y); started = true; } else { ectx.lineTo(x, y); }
     });
     ectx.stroke();
   });
@@ -758,15 +862,20 @@ function drawHeatmap(canvasId, z, res, ptsX, ptsY, ptsC) {
   for (let row = 0; row < res; row++) {
     for (let col = 0; col < res; col++) {
       const p = z[row * res + col];
-      // Синий (0) -> Тёмный (0.5) -> Коралловый (1)
-      const r = Math.round(35 + 205 * p);
-      const g = Math.round(70 + 35 * (1 - Math.abs(p - 0.5) * 2));
-      const b = Math.round(230 - 175 * p);
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      if (!isNum(p)) {
+        ctx.fillStyle = "#1f2733";
+      } else {
+        // Синий (0) -> Тёмный (0.5) -> Коралловый (1)
+        const r = Math.round(35 + 205 * p);
+        const g = Math.round(70 + 35 * (1 - Math.abs(p - 0.5) * 2));
+        const b = Math.round(230 - 175 * p);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+      }
       ctx.fillRect(col * cw, (res - 1 - row) * ch, Math.ceil(cw), Math.ceil(ch));
     }
   }
   for (let i = 0; i < ptsX.length; i++) {
+    if (!isNum(ptsX[i]) || !isNum(ptsY[i])) continue;
     const px = ((ptsX[i] + 1.2) / 2.4) * W;
     const py = (1 - (ptsY[i] + 1.2) / 2.4) * H;
     ctx.beginPath(); ctx.arc(px, py, 3.1, 0, Math.PI * 2);
@@ -778,22 +887,22 @@ function drawHeatmap(canvasId, z, res, ptsX, ptsY, ptsC) {
 
 function draw2D(d) {
   document.getElementById("m2Step").textContent = d.step;
-  document.getElementById("m2KanAcc").textContent = (d.acc_kan * 100).toFixed(1) + "%";
-  document.getElementById("m2MlpAcc").textContent = (d.acc_mlp * 100).toFixed(1) + "%";
+  document.getElementById("m2KanAcc").textContent = fmtPct(d.acc_kan, 1);
+  document.getElementById("m2MlpAcc").textContent = fmtPct(d.acc_mlp, 1);
   document.getElementById("m2Params").textContent = `${d.kan_params} / ${d.mlp_params}`;
   document.getElementById("t2Kan").textContent = `mlx-KANs (${d.variant.toUpperCase()}, 2→10→1)`;
-  document.getElementById("s2Kan").textContent = `${(d.acc_kan*100).toFixed(1)}% | ${d.kan_params} params`;
-  document.getElementById("s2Mlp").textContent = `${(d.acc_mlp*100).toFixed(1)}% | ${d.mlp_params} params`;
+  document.getElementById("s2Kan").textContent = `${fmtPct(d.acc_kan, 1)} | ${d.kan_params} params`;
+  document.getElementById("s2Mlp").textContent = `${fmtPct(d.acc_mlp, 1)} | ${d.mlp_params} params`;
   drawHeatmap("cv2dKan", d.z_kan, d.grid_res, d.pts_x, d.pts_y, d.pts_c);
   drawHeatmap("cv2dMlp", d.z_mlp, d.grid_res, d.pts_x, d.pts_y, d.pts_c);
 }
 
 function drawSpeed(d) {
-  const c = d.current;
-  document.getElementById("spAmx").textContent = c.amx_ms.toFixed(3) + " ms";
-  document.getElementById("spLutN").textContent = c.lut_neon_ms.toFixed(3) + " ms";
-  document.getElementById("spMetal").textContent = c.metal_ms.toFixed(3) + " ms";
-  document.getElementById("spMlp").textContent = c.mlp_ms.toFixed(3) + " ms";
+  const c = d.current || {};
+  document.getElementById("spAmx").textContent = fmtFix(c.amx_ms, 3) + " ms";
+  document.getElementById("spLutN").textContent = fmtFix(c.lut_neon_ms, 3) + " ms";
+  document.getElementById("spMetal").textContent = fmtFix(c.metal_ms, 3) + " ms";
+  document.getElementById("spMlp").textContent = fmtFix(c.mlp_ms, 3) + " ms";
   document.getElementById("spBatchTag").textContent = `B = ${d.batch} | ${d.device}`;
 
   const cv = document.getElementById("cvSpeed");
@@ -802,7 +911,8 @@ function drawSpeed(d) {
   ctx.clearRect(0, 0, W, H);
   const hist = d.history || [];
   if (hist.length < 2) return;
-  const maxVal = Math.max(...hist.flatMap(h => [h.metal_ms, h.lut_metal_ms, h.amx_ms, h.lut_neon_ms, h.mlp_ms])) * 1.15;
+  const vals = hist.flatMap(h => [h.metal_ms, h.lut_metal_ms, h.amx_ms, h.lut_neon_ms, h.mlp_ms]).filter(isNum);
+  const maxVal = (vals.length ? Math.max(...vals) : 1.0) * 1.15 || 1.0;
 
   ctx.strokeStyle = "#1f2733"; ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
@@ -821,10 +931,12 @@ function drawSpeed(d) {
   ];
   series.forEach(([key, color, label], idx) => {
     ctx.strokeStyle = color; ctx.lineWidth = 2.5; ctx.beginPath();
+    let started = false;
     hist.forEach((h, i) => {
+      if (!isNum(h[key])) { started = false; return; }
       const x = pad + (i / (hist.length - 1)) * (W - 2*pad);
       const y = H - pad - (h[key] / maxVal) * (H - 2*pad);
-      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
     });
     ctx.stroke();
     ctx.fillStyle = color; ctx.font = "bold 12px sans-serif";
@@ -835,11 +947,15 @@ function drawSpeed(d) {
 // Подписка на поток Server-Sent Events
 const es = new EventSource("/api/stream");
 es.onmessage = (ev) => {
-  const d = JSON.parse(ev.data);
-  document.getElementById("btnToggle").textContent = d.running ? "Пауза" : "Продолжить";
-  if (d.mode === "1d") draw1D(d);
-  else if (d.mode === "2d") draw2D(d);
-  else if (d.mode === "speed") drawSpeed(d);
+  try {
+    const d = JSON.parse(ev.data);
+    document.getElementById("btnToggle").textContent = d.running ? "Пауза" : "Продолжить";
+    if (d.mode === "1d") draw1D(d);
+    else if (d.mode === "2d") draw2D(d);
+    else if (d.mode === "speed") drawSpeed(d);
+  } catch (err) {
+    console.error("SSE render error:", err);
+  }
 };
 fetch("/api/info").then(r => r.json()).then(info => {
   document.getElementById("devBadge").textContent = `mlx-KANs v${info.version} • ${info.device_name} (SIMD=${info.simd_width})`;
@@ -891,11 +1007,11 @@ def make_handler(engine: RealtimeEngine):
                                 lambda: engine.frame_seq != last_seq or engine.stop_event.is_set(),
                                 timeout=1.0,
                             )
-                            frame = engine.latest_frame
+                            frame_json = engine.latest_frame_json
                             seq = engine.frame_seq
-                        if frame is not None and seq != last_seq:
+                        if frame_json is not None and seq != last_seq:
                             last_seq = seq
-                            msg = f"data: {json.dumps(frame)}\n\n".encode("utf-8")
+                            msg = b"data: " + frame_json + b"\n\n"
                             self.wfile.write(msg)
                             self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
@@ -905,14 +1021,27 @@ def make_handler(engine: RealtimeEngine):
 
         def do_POST(self) -> None:
             if urlparse(self.path).path == "/api/cmd":
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                cmd = json.loads(raw.decode("utf-8"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self.send_error(400, "Invalid Content-Length")
+                    return
+                if length < 0 or length > 65536:
+                    self.send_error(400, "Content-Length out of range")
+                    return
+                try:
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    cmd = _validate_cmd(json.loads(raw.decode("utf-8")))
+                except (ValueError, UnicodeDecodeError) as exc:
+                    self.send_error(400, f"Invalid command payload: {exc}")
+                    return
                 engine.send_cmd(cmd)
+                body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(body)
                 return
             self.send_error(404)
 
@@ -946,7 +1075,9 @@ def main() -> None:
         print("\nОстановка сервера...")
     finally:
         engine.stop_event.set()
-        server.shutdown()
+        with engine.frame_cond:
+            engine.frame_cond.notify_all()
+        server.server_close()
 
 
 if __name__ == "__main__":

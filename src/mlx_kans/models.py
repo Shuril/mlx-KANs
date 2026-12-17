@@ -16,6 +16,10 @@ from .layers import (
     KANLayerBase,
     KANLinear,
     _clone_norm,
+    _ensure_mx,
+    _infer_layer_dtype,
+    _set_dtype_preserving_bspline_grids,
+    _unfreeze_preserving_frozen_buffers,
 )
 
 
@@ -46,10 +50,20 @@ class BakedKAN(nn.Module):
         self.residual = bool(residual)
         self.freeze(recurse=True)
 
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        """Keep BakedKAN frozen (compiled inference-only model)."""
+        self.freeze(recurse=True)
+        return self
+
     def __call__(self, x: Union[mx.array, np.ndarray]) -> Union[mx.array, np.ndarray]:
         if isinstance(x, np.ndarray) and all(getattr(layer, "backend", None) == "amx" for layer in self.layers):
             return self.forward_amx(x)
-        cur: mx.array = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
+        cur: mx.array = _ensure_mx(x)
         if not mx.issubdtype(cur.dtype, mx.floating):
             cur = cur.astype(mx.float32)
         for i, layer in enumerate(self.layers):
@@ -146,7 +160,7 @@ class KAN(nn.Module):
         all_amx = all(getattr(layer, "backend", None) == "amx" for layer in self.layers)
         if was_np and all_amx and (self.drop is None or not self.training):
             return self.forward_amx(x)
-        cur: mx.array = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
+        cur: mx.array = _ensure_mx(x)
         if not mx.issubdtype(cur.dtype, mx.floating):
             cur = cur.astype(mx.float32)
         for i, layer in enumerate(self.layers):
@@ -178,7 +192,7 @@ class KAN(nn.Module):
         ridge_lambda: float = 1e-5,
     ) -> None:
         """Propagate x through the network and adaptively update all BSplineKANLayer grids."""
-        h = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
+        h = _ensure_mx(x)
         if not mx.issubdtype(h.dtype, mx.floating):
             h = h.astype(mx.float32)
         for i, layer in enumerate(self.layers):
@@ -198,9 +212,31 @@ class KAN(nn.Module):
         ridge_lambda: float = 1e-5,
     ) -> None:
         """Coarse-to-fine grid refinement across all BSplineKANLayer layers."""
-        h = mx.array(x, dtype=mx.float32) if isinstance(x, np.ndarray) else x
-        if h is not None and not mx.issubdtype(h.dtype, mx.floating):
-            h = h.astype(mx.float32)
+        if isinstance(new_grid_size, bool) or not isinstance(new_grid_size, int):
+            raise ValueError(f"new_grid_size must be an int, got {type(new_grid_size).__name__}.")
+        if not (
+            math.isfinite(float(grid_eps))
+            and math.isfinite(float(margin))
+            and math.isfinite(float(ridge_lambda))
+            and float(ridge_lambda) >= 0.0
+        ):
+            raise ValueError(
+                f"grid_eps ({grid_eps}), margin ({margin}), and ridge_lambda ({ridge_lambda}) "
+                "must be finite with ridge_lambda >= 0."
+            )
+        for idx, layer in enumerate(self.layers):
+            if isinstance(layer, BSplineKANLayer) and new_grid_size <= layer.grid_size:
+                raise ValueError(
+                    f"new_grid_size ({new_grid_size}) must exceed layer {idx} grid_size ({layer.grid_size})."
+                )
+        h = _ensure_mx(x) if x is not None else None
+        if h is not None:
+            if not mx.issubdtype(h.dtype, mx.floating):
+                h = h.astype(mx.float32)
+            if h.ndim < 1 or h.shape[-1] != self.widths[0]:
+                raise ValueError(f"Expected x last dim == {self.widths[0]}, got shape {h.shape}.")
+            if h.size == 0:
+                raise ValueError("extend_grid requires at least 1 sample when x is provided (got empty batch).")
         for i, layer in enumerate(self.layers):
             inp = None
             if h is not None:
@@ -274,7 +310,7 @@ class KAN(nn.Module):
         margin: float = 0.25,
         interp: str = "linear",
         dtype: Optional[mx.Dtype] = None,
-        backend: str = "metal",
+        backend: Optional[str] = None,
     ) -> BakedKAN:
         """Compile the entire multi-layer KAN into an O(1)-per-edge Metal or NEON/AMX LUT model.
 
@@ -285,10 +321,11 @@ class KAN(nn.Module):
             raise ValueError(f"lut_size must be >= 2, got {lut_size}.")
         if not (math.isfinite(float(margin)) and float(margin) >= 0.0):
             raise ValueError(f"margin must be finite and >= 0, got {margin}.")
+        if backend is None:
+            backend = "amx" if all(getattr(layer, "backend", None) == "amx" for layer in self.layers) else "metal"
         if calibration_x is not None:
-            if isinstance(calibration_x, np.ndarray):
-                calibration_x = mx.array(calibration_x, dtype=mx.float32)
-            elif not mx.issubdtype(calibration_x.dtype, mx.floating):
+            calibration_x = _ensure_mx(calibration_x)
+            if not mx.issubdtype(calibration_x.dtype, mx.floating):
                 calibration_x = calibration_x.astype(mx.float32)
             if calibration_x.size == 0:
                 raise ValueError("calibration_x must be non-empty.")
@@ -297,8 +334,10 @@ class KAN(nn.Module):
                     f"calibration_x last dim must match input width {self.widths[0]}, got shape {calibration_x.shape}."
                 )
         baked_layers: List[BakedLUTKANLayer] = []
+        cloned_norms: List[Optional[nn.Module]] = []
         h = calibration_x
         for i, layer in enumerate(self.layers):
+            layer_dtype = dtype if dtype is not None else _infer_layer_dtype(layer)
             layer_range = x_range
             if h is not None:
                 norm = self.norms[i]
@@ -334,23 +373,24 @@ class KAN(nn.Module):
             baked_layers.append(
                 layer.bake_lut(
                     lut_size=lut_size, x_range=layer_range, interp=interp,
-                    dtype=dtype, backend=backend,
+                    dtype=layer_dtype, backend=backend,
                 )
             )
-        cloned_norms = [_clone_norm(n, dtype=dtype) for n in self.norms]
+            cloned_norms.append(_clone_norm(self.norms[i], dtype=layer_dtype))
         return BakedKAN(baked_layers, cloned_norms, residual=self.residual)
 
     def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
         """Cast model parameters to `dtype`, preserving float32 spline knot grids."""
-        saved_grids = [
-            (layer, layer.grid)
-            for layer in self.layers
-            if isinstance(layer, BSplineKANLayer)
-        ]
-        super().set_dtype(dtype, predicate=predicate)
-        for layer, orig_grid in saved_grids:
-            layer.grid = orig_grid
-            layer.freeze(keys=["grid"], recurse=False)
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        """Unfreeze trainable parameters while keeping structural buffers frozen."""
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)
 
 
 DeepKAN = KAN

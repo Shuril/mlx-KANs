@@ -41,7 +41,7 @@ Below Python, ten `.metal` files in `src/mlx_kans/metal/` define 39 Metal kernel
 
 The native C99/Objective-C extension (`csrc/`) handles double-precision (`float64`) ridge-regularized Cholesky least squares for `update_grid` and `extend_grid`, plus symbolic regression over 16 elementary functions. It also implements small-batch CPU inference (`forward_amx`) using ARM64 NEON and Apple Accelerate `cblas_sgemm` (AMX). On Apple M1, `forward_amx` runs $2.24\times$ to $15.85\times$ faster than Metal GPU for layer widths 128 and 256 at batch sizes $B \le 128$ because it avoids Metal command-buffer dispatch overhead. Projects that embed KAN inference outside Python can link against the standalone shared library (`libmlx_kans.dylib`) and C header (`include/mlx_kans.h`). For deployment, `BakedLUTKANLayer` samples any trained additive layer onto an $L$-point table per edge and evaluates it in $O(1)$ time with linear or Catmull--Rom cubic interpolation in `fp32` or `fp16`.
 
-Numerical accuracy, analytical VJPs against finite differences, C buffer validation, and boundary cases are checked by 562 automated `pytest` and `Hypothesis` tests.
+Numerical accuracy, analytical VJPs against finite differences, C buffer validation, and boundary cases are checked by 584 automated `pytest` and `Hypothesis` tests.
 
 # Research impact statement
 

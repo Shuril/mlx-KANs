@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from .layers import KANLinear, _ensure_mx
+from .layers import (
+    KANLinear,
+    _ensure_mx,
+    _set_dtype_preserving_bspline_grids,
+    _unfreeze_preserving_frozen_buffers,
+)
 
 
 class KANGRUCell(nn.Module):
@@ -50,6 +55,17 @@ class KANGRUCell(nn.Module):
         r = zr[..., self.hidden_size :]
         n = mx.tanh(self.cand_n(mx.concatenate([x, r * h], axis=-1)))
         return (1.0 - z) * n + z * h
+
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)
 
 
 class KANGRU(nn.Module):
@@ -95,3 +111,14 @@ class KANGRU(nn.Module):
             h = self.cell(x[:, t, :], h)
             outputs.append(h)
         return mx.stack(outputs, axis=1), h
+
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)

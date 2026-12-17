@@ -9,10 +9,16 @@ template <typename GridPtr>
 inline int bspline_find_span(GridPtr t, int G, int k, float x) {
     int lo = k;
     int hi = G + k - 1;
-    if (x <= t[lo]) return lo;
-    if (x >= t[hi + 1]) return hi;
+    if (x <= t[lo]) {
+        while (lo < hi && t[lo] == t[lo + 1]) lo++;
+        return lo;
+    }
+    if (x >= t[hi + 1]) {
+        while (hi > lo && t[hi] == t[hi + 1]) hi--;
+        return hi;
+    }
     while (lo < hi) {
-        int mid = (lo + hi + 1) >> 1;
+        int mid = lo + ((hi - lo + 1) >> 1);
         if (x < t[mid]) {
             hi = mid - 1;
         } else {
@@ -175,7 +181,9 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
     device T* out = basis + bd * size_t(K);
     float xv = float(x[bd]);
     auto t = grid + size_t(d) * size_t(grid_stride);
-    if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+    if (metal::isnan(xv)) {
+        for (int c = 0; c < K; ++c) out[c] = T(xv);
+    } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
         int s = bspline_find_span(t, G, K_DEG, xv);
         float N[K_DEG + 1];
         bspline_eval_nonzero<K_DEG>(t, s, xv, N);
@@ -217,7 +225,9 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
     float xv = float(x[bd]);
     auto t = grid + size_t(d) * size_t(grid_stride);
     float acc = 0.0f;
-    if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+    if (metal::isnan(xv)) {
+        acc = xv;
+    } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
         int s = bspline_find_span(t, G, K_DEG, xv);
         float dN[K_DEG + 1];
         bspline_eval_nonzero_deriv<K_DEG>(t, s, xv, dN);
@@ -253,7 +263,9 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
 
     device T* out = basis + bd * size_t(K);
     auto t = grid + size_t(d) * size_t(grid_stride);
-    if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+    if (metal::isnan(xv)) {
+        for (int c = 0; c < K; ++c) out[c] = T(xv);
+    } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
         int s = bspline_find_span(t, G, K_DEG, xv);
         float N[K_DEG + 1];
         bspline_eval_nonzero<K_DEG>(t, s, xv, N);
@@ -294,7 +306,9 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
     float xv = float(x[bd]);
     auto t = grid + size_t(d) * size_t(grid_stride);
     float acc = float(dact_x[bd]) * kan_base_act_deriv<ACT>(xv);
-    if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+    if (metal::isnan(xv)) {
+        acc = xv;
+    } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
         int s = bspline_find_span(t, G, K_DEG, xv);
         float dN[K_DEG + 1];
         bspline_eval_nonzero_deriv<K_DEG>(t, s, xv, dN);
@@ -343,7 +357,9 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
                 acc = metal::fma(kan_load_f4(w_base + size_t(d) * size_t(D_out) + size_t(o0)), float4(act_v), acc);
             }
             auto t = grid + size_t(d) * size_t(grid_stride);
-            if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+            if (metal::isnan(xv)) {
+                acc += float4(xv);
+            } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
                 int s = bspline_find_span(t, G, K_DEG, xv);
                 bspline_eval_nonzero<K_DEG>(t, s, xv, N);
                 size_t w_row = (size_t(d) * size_t(K) + size_t(s - K_DEG)) * size_t(D_out) + size_t(o0);
@@ -365,7 +381,9 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
                 acc3 = metal::fma(float(w_base[wb_off + 3]), act_v, acc3);
             }
             auto t = grid + size_t(d) * size_t(grid_stride);
-            if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+            if (metal::isnan(xv)) {
+                acc0 += xv; acc1 += xv; acc2 += xv; acc3 += xv;
+            } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
                 int s = bspline_find_span(t, G, K_DEG, xv);
                 bspline_eval_nonzero<K_DEG>(t, s, xv, N);
                 size_t w_row = (size_t(d) * size_t(K) + size_t(s - K_DEG)) * size_t(D_out) + size_t(o0);
@@ -395,7 +413,11 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
                 if (rem > 2) acc2 = metal::fma(float(w_base[wb_off + 2]), act_v, acc2);
             }
             auto t = grid + size_t(d) * size_t(grid_stride);
-            if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+            if (metal::isnan(xv)) {
+                if (rem > 0) acc0 += xv;
+                if (rem > 1) acc1 += xv;
+                if (rem > 2) acc2 += xv;
+            } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
                 int s = bspline_find_span(t, G, K_DEG, xv);
                 bspline_eval_nonzero<K_DEG>(t, s, xv, N);
                 size_t w_row = (size_t(d) * size_t(K) + size_t(s - K_DEG)) * size_t(D_out) + size_t(o0);
@@ -436,6 +458,12 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
 
     size_t bd = size_t(b) * size_t(D_in) + size_t(d);
     float xv = float(x[bd]);
+    if (metal::isnan(xv)) {
+        if (lane == 0) {
+            dx[bd] = T(xv);
+        }
+        return;
+    }
     auto t = grid + size_t(d) * size_t(grid_stride);
     bool active = (xv >= t[K_DEG] && xv <= t[G + K_DEG]);
     int base = 0;
@@ -497,7 +525,13 @@ inline void bspline_eval_nonzero_deriv(GridPtr t, int s, float x, thread float* 
 
     for (int b = b_start; b < b_end; ++b) {
         float xv = float(x[size_t(b) * size_t(D_in) + size_t(d)]);
-        if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
+        if (metal::isnan(xv)) {
+            for (int c = 0; c < K; ++c) {
+                metal::atomic_fetch_add_explicit(
+                    &dw_spl[dst_base + size_t(c) * size_t(D_out)], xv, metal::memory_order_relaxed
+                );
+            }
+        } else if (xv >= t[K_DEG] && xv <= t[G + K_DEG]) {
             int s = bspline_find_span(t, G, K_DEG, xv);
             bspline_eval_nonzero<K_DEG>(t, s, xv, N);
             float g = float(dy[size_t(b) * size_t(D_out) + size_t(o)]);

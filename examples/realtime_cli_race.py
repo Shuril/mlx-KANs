@@ -52,7 +52,9 @@ class BaselineMLP(nn.Module):
 def sparkline(vals: list[float], width: int = 24) -> str:
     if not vals:
         return ""
-    tail = vals[-width:]
+    tail = [v for v in vals[-width:] if math.isfinite(v)]
+    if not tail:
+        return ""
     logs = [math.log10(max(v, 1e-8)) for v in tail]
     lo, hi = min(logs), max(logs)
     span = max(1e-6, hi - lo)
@@ -62,14 +64,24 @@ def sparkline(vals: list[float], width: int = 24) -> str:
 def render_ascii_slice(x_grid: np.ndarray, y_true: np.ndarray, y_kan: np.ndarray, y_mlp: np.ndarray, w: int = 66, h: int = 12) -> Text:
     canvas = [[" " for _ in range(w)] for _ in range(h)]
     colors = [["" for _ in range(w)] for _ in range(h)]
-    ymin = float(min(y_true.min(), y_kan.min(), y_mlp.min())) - 0.1
-    ymax = float(max(y_true.max(), y_kan.max(), y_mlp.max())) + 0.1
+    finite_vals = np.concatenate([
+        y_true[np.isfinite(y_true)],
+        y_kan[np.isfinite(y_kan)],
+        y_mlp[np.isfinite(y_mlp)],
+    ])
+    if finite_vals.size == 0:
+        ymin, ymax = -1.0, 1.0
+    else:
+        ymin = float(finite_vals.min()) - 0.1
+        ymax = float(finite_vals.max()) + 0.1
     span = max(1e-5, ymax - ymin)
 
     def put(ys: np.ndarray, ch: str, style: str):
         for col in range(w):
             idx = int(col * (len(ys) - 1) / (w - 1))
             val = float(ys[idx])
+            if not math.isfinite(val):
+                continue
             row = h - 1 - int(round((val - ymin) / span * (h - 1)))
             row = max(0, min(h - 1, row))
             canvas[row][col] = ch
@@ -101,6 +113,10 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=240)
     parser.add_argument("--delay", type=float, default=0.02, help="Пауза между шагами (с) для плавности анимации")
     args = parser.parse_args()
+    if args.steps < 1:
+        parser.error("--steps must be >= 1")
+    if args.delay < 0.0 or not math.isfinite(args.delay):
+        parser.error("--delay must be finite and >= 0")
 
     info = mlx_kans.native.metal_device_info()
     mx.random.seed(42)

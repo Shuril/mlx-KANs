@@ -63,8 +63,8 @@ def _apply_base_act_mlx(x: mx.array, act_id: int) -> mx.array:
         safe_x = mx.where(neg_sat | pos_sat, zeros, x)
         return mx.where(neg_sat, zeros, mx.where(pos_sat, x, nn.silu(safe_x)))
     if act_id == 2:
-        xc = mx.clip(x, -20.0, 20.0)
-        return mx.where(x < -20.0, mx.zeros_like(x), mx.where(x > 20.0, x, nn.gelu_approx(xc)))
+        xc = mx.where(mx.isnan(x), x, mx.clip(x, -20.0, 20.0))
+        return mx.where(mx.isnan(x), x, mx.where(x < -20.0, mx.zeros_like(x), mx.where(x > 20.0, x, nn.gelu_approx(xc))))
     if act_id == 3:
         return mx.tanh(x)
     if act_id == 4:
@@ -146,6 +146,8 @@ def _cached_lut_params(x_min: float, x_max: float, L: int) -> mx.array:
 
 @lru_cache(maxsize=256)
 def _validate_f32_relu_range(x_min: float, x_max: float, G: int, k: int) -> None:
+    if G < 1 or k < 1 or G + k >= (1 << 24):
+        raise ValueError(f"ReLU-KAN requires G >= 1, k >= 1, and G + k < {1 << 24}, got G={G}, k={k}.")
     lo, hi = float(x_min), float(x_max)
     if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
         raise ValueError(f"x_min ({x_min}) and x_max ({x_max}) must be finite with x_max > x_min.")
@@ -207,13 +209,22 @@ def _validate_f32_poly_params(poly_id: int, alpha: float, beta: float) -> None:
         raise ValueError(f"Jacobi parameters must satisfy float32 alpha > -1 and beta > -1, got ({alpha}, {beta}).")
     if poly_id == 5 and not (a32 > -1.0):
         raise ValueError(f"Laguerre parameter must satisfy float32 alpha > -1, got {alpha}.")
-    if poly_id == 7 and not (a32 > -0.5):
-        raise ValueError(f"Gegenbauer parameter lam must satisfy float32 lam > -0.5, got {alpha}.")
+    if poly_id == 7 and not (a32 > -0.5 and a32 != 0.0):
+        raise ValueError(
+            f"Gegenbauer parameter lam must satisfy float32 lam > -0.5 and lam != 0.0, got {alpha}."
+        )
+
+
+def _to_mx(x: mx.array | np.ndarray) -> mx.array:
+    if isinstance(x, mx.array):
+        return x
+    if isinstance(x, np.ndarray) and any(s < 0 for s in x.strides):
+        x = np.ascontiguousarray(x)
+    return mx.array(x)
 
 
 def _flatten_leading(x: mx.array | np.ndarray):
-    if isinstance(x, np.ndarray):
-        x = mx.array(x)
+    x = _to_mx(x)
     if x.ndim < 1:
         raise ValueError(f"Expected input tensor with ndim >= 1, got shape {x.shape}.")
     if not mx.issubdtype(x.dtype, mx.floating):
@@ -455,7 +466,8 @@ def bspline_kan(
         raise ValueError(f"w_base shape {w_base.shape} expected ({D_in}, {D_out}).")
     if bias is not None and bias.shape != (D_out,):
         raise ValueError(f"bias shape {bias.shape} expected ({D_out},).")
-    act_id = _validate_base_act(base_act) if w_base is not None else 0
+    act_id_val = _validate_base_act(base_act)
+    act_id = act_id_val if w_base is not None else 0
     has_bias = bias is not None
     if B == 0:
         out_dt = _promoted_dtype(x2, w_spl, w_base if act_id > 0 else None, bias if has_bias else None)
@@ -684,7 +696,8 @@ def rbf_kan(
     if bias is not None and bias.shape != (D_out,):
         raise ValueError(f"bias shape {bias.shape} expected ({D_out},).")
     mode_id = 0 if mode == "gaussian" else 1
-    act_id = _validate_base_act(base_act) if w_base is not None else 0
+    act_id_val = _validate_base_act(base_act)
+    act_id = act_id_val if w_base is not None else 0
     has_bias = bias is not None
     if B == 0:
         out_dt = _promoted_dtype(x2, w_rbf, w_base if act_id > 0 else None, bias if has_bias else None)
@@ -788,7 +801,8 @@ def relu_kan(
         raise ValueError(f"w_base shape {w_base.shape} expected ({D_in}, {D_out}).")
     if bias is not None and bias.shape != (D_out,):
         raise ValueError(f"bias shape {bias.shape} expected ({D_out},).")
-    act_id = _validate_base_act(base_act) if w_base is not None else 0
+    act_id_val = _validate_base_act(base_act)
+    act_id = act_id_val if w_base is not None else 0
     has_bias = bias is not None
     if B == 0:
         out_dt = _promoted_dtype(x2, w_relu, w_base if act_id > 0 else None, bias if has_bias else None)
@@ -1042,7 +1056,8 @@ def poly_kan(
     if poly_type == "legendre":
         alpha, beta = 0.0, 0.0
     _validate_f32_poly_params(poly_id, alpha, beta)
-    act_id = _validate_base_act(base_act) if w_base is not None else 0
+    act_id_val = _validate_base_act(base_act)
+    act_id = act_id_val if w_base is not None else 0
     has_bias = bias is not None
     if B == 0:
         out_dt = _promoted_dtype(x2, w_poly, w_base if act_id > 0 else None, bias if has_bias else None)
@@ -1212,7 +1227,8 @@ def fourier_kan(
         raise ValueError(f"w_base shape {w_base.shape} expected ({D_in}, {D_out}).")
     if bias is not None and bias.shape != (D_out,):
         raise ValueError(f"bias shape {bias.shape} expected ({D_out},).")
-    act_id = _validate_base_act(base_act) if w_base is not None else 0
+    act_id_val = _validate_base_act(base_act)
+    act_id = act_id_val if w_base is not None else 0
     has_bias = bias is not None
     if B == 0:
         out_dt = _promoted_dtype(x2, w_fourier, w_base if act_id > 0 else None, bias if has_bias else None)
@@ -1337,7 +1353,8 @@ def wav_kan(
     if bias is not None and bias.shape != (D_out,):
         raise ValueError(f"bias shape {bias.shape} expected ({D_out},).")
     wtype_id = WAVELET_TYPE_MAP[wavelet]
-    act_id = _validate_base_act(base_act) if w_base is not None else 0
+    act_id_val = _validate_base_act(base_act)
+    act_id = act_id_val if w_base is not None else 0
     has_bias = bias is not None
     if B == 0:
         out_dt = _promoted_dtype(x2, w_wav, mu, scale, w_base if act_id > 0 else None, bias if has_bias else None)
@@ -1476,8 +1493,7 @@ def im2col_2d(
     dilation: tuple[int, int] = (1, 1),
 ) -> mx.array:
     """NHWC 2D im2col Metal op with zero-atomic gather col2im VJP."""
-    if isinstance(x, np.ndarray):
-        x = mx.array(x)
+    x = _to_mx(x)
     if x.ndim != 4:
         raise ValueError(f"im2col_2d expects 4D NHWC tensor, got shape {x.shape}.")
     kh, kw = int(kernel_size[0]), int(kernel_size[1])
@@ -1546,8 +1562,7 @@ def im2col_1d(
     dilation: int = 1,
 ) -> mx.array:
     """NLC 1D im2col Metal op with zero-atomic gather col2im VJP."""
-    if isinstance(x, np.ndarray):
-        x = mx.array(x)
+    x = _to_mx(x)
     if x.ndim != 3:
         raise ValueError(f"im2col_1d expects 3D NLC tensor, got shape {x.shape}.")
     k, s, p, d = int(kernel_size), int(stride), int(padding), int(dilation)

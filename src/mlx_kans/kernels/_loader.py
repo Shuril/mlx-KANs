@@ -9,7 +9,7 @@ from typing import Dict, Tuple
 
 import mlx.core as mx
 
-METAL_DIR = Path(__file__).resolve().parent.parent / "metal"
+METAL_DIR = (Path(__file__).resolve().parent.parent / "metal").resolve()
 
 _KERNEL_RE = re.compile(r"^//\s*@kernel:\s*(\w+)\s*$")
 _HEADER_RE = re.compile(r"^//\s*@header\s*$")
@@ -67,7 +67,7 @@ def get_metal_kernel(
     output_names: Tuple[str, ...],
     atomic_outputs: bool = False,
     ensure_row_contiguous: bool = True,
-    math_mode: str = "fast",
+    math_mode: str = "safe",
 ):
     """Compile and cache an mx.fast.metal_kernel from our .metal library."""
     global _SUPPORTS_COMPILE_OPTIONS
@@ -107,10 +107,12 @@ def get_metal_kernel(
 
 def choose_tg_2d(gx: int, gy: int, max_x: int = 32, max_y: int = 8) -> Tuple[int, int, int]:
     """Choose Apple Silicon SIMD-friendly 2D threadgroup dimensions."""
-    tx = min(max_x, max(1, gx))
-    ty = min(max_y, max(1, gy))
+    tx = max(1, min(max_x, max(1, gx)))
+    ty = max(1, min(max_y, max(1, gy)))
     while tx * ty > 256 and ty > 1:
         ty //= 2
+    while tx * ty > 256 and tx > 1:
+        tx //= 2
     return (tx, ty, 1)
 
 

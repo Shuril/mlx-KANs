@@ -8,7 +8,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
-from . import _mlx_kans_c  # type: ignore[attr-defined]
+try:
+    from . import _mlx_kans_c  # type: ignore[attr-defined]
+except ImportError as exc:
+    raise ImportError(
+        "The compiled C extension 'mlx_kans._mlx_kans_c' is not built or could not be loaded. "
+        "Rebuild it with `pip install -e . --no-build-isolation` or `python3 setup.py build_ext --inplace`."
+    ) from exc
 
 ACT_NAME_TO_ID = {
     None: 0,
@@ -86,6 +92,39 @@ def _flatten_x_np(x: Any) -> Tuple[np.ndarray, Tuple[int, ...]]:
     return x_np, orig
 
 
+def _validate_lut_f32_range(x_min: float, x_max: float, lut_size: int) -> None:
+    if lut_size < 2 or lut_size > (1 << 24) + 1:
+        raise ValueError(f"lut_size must be in [2, {(1 << 24) + 1}], got {lut_size}.")
+    lo_f, hi_f = float(x_min), float(x_max)
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f) and hi_f > lo_f):
+        raise ValueError(f"x_min ({x_min}) and x_max ({x_max}) must be finite with x_max > x_min.")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        lo32 = float(np.float32(lo_f))
+        hi32 = float(np.float32(hi_f))
+        x_mid32 = float(np.float32(0.5 * (lo_f + hi_f)))
+        scale32 = float(np.float32(float(lut_size - 1) / (hi_f - lo_f)))
+    if not (
+        math.isfinite(lo32)
+        and math.isfinite(hi32)
+        and hi32 > lo32
+        and math.isfinite(x_mid32)
+        and math.isfinite(scale32)
+        and scale32 > 0.0
+    ):
+        raise ValueError(f"LUT range ({x_min}, {x_max}) with L={lut_size} is not representable in float32.")
+
+
+def _validate_bspline_grid_np(g_np: np.ndarray, D_in: int, G: int, k: int) -> None:
+    if g_np.shape != (D_in, G + 2 * k + 1):
+        raise ValueError(f"grid shape {g_np.shape} expected ({D_in}, {G + 2 * k + 1}).")
+    if not np.all(np.isfinite(g_np)):
+        raise ValueError("grid must contain only finite float32 values.")
+    if np.any(np.diff(g_np, axis=1) < 0.0):
+        raise ValueError("grid knots must be non-decreasing along each input dimension.")
+    if not np.all(g_np[:, G + k] > g_np[:, k]):
+        raise ValueError("grid must have a non-degenerate active domain (t[G+k] > t[k]).")
+
+
 def metal_device_info() -> Dict[str, Any]:
     """Return Apple Silicon Metal GPU properties directly from Metal framework."""
     return _mlx_kans_c.metal_device_info()
@@ -98,13 +137,18 @@ def bspline_basis_cpu(
     k: int,
 ) -> np.ndarray:
     """Evaluate B-spline basis [B, D_in, G + k] using the C engine."""
+    if G < 1 or k < 1 or k > 15:
+        raise ValueError(f"G must be >= 1 and k in [1, 15], got G={G}, k={k}.")
     x_np = _to_f32_np(x)
     g_np = _to_f32_np(grid)
     if x_np.ndim != 2:
         raise ValueError(f"x must be 2D [B, D_in], got shape {x_np.shape}.")
     B, D_in = x_np.shape
-    if g_np.shape != (D_in, G + 2 * k + 1):
-        raise ValueError(f"grid shape {g_np.shape} expected ({D_in}, {G + 2 * k + 1}).")
+    if D_in < 1:
+        raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
+    _validate_bspline_grid_np(g_np, D_in, G, k)
+    if B == 0:
+        return np.empty((0, D_in, G + k), dtype=np.float32)
     out = np.empty((B, D_in, G + k), dtype=np.float32)
     _mlx_kans_c.bspline_basis_cpu(x_np, g_np, out, int(B), int(D_in), int(G), int(k))
     return out
@@ -118,12 +162,20 @@ def compute_adaptive_grid(
     margin: float = 0.01,
 ) -> mx.array:
     """Compute adaptive quantile+uniform B-spline knot grid [D_in, G + 2*k + 1] in C."""
+    if G < 1 or k < 1 or k > 15:
+        raise ValueError(f"G must be >= 1 and k in [1, 15], got G={G}, k={k}.")
+    if not (math.isfinite(float(grid_eps)) and 0.0 <= float(grid_eps) <= 1.0):
+        raise ValueError(f"grid_eps must be finite and in [0, 1], got {grid_eps}.")
+    if not (math.isfinite(float(margin)) and float(margin) >= 0.0):
+        raise ValueError(f"margin must be finite and >= 0, got {margin}.")
     x_np = _to_f32_np(x)
     if x_np.ndim < 2:
         raise ValueError(f"x must have ndim >= 2, got shape {x_np.shape}.")
     if x_np.ndim > 2:
         x_np = x_np.reshape(-1, x_np.shape[-1])
     B, D_in = x_np.shape
+    if B < 1 or D_in < 1:
+        raise ValueError(f"x must be non-empty with B >= 1 and D_in >= 1, got shape {x_np.shape}.")
     out_grid = np.empty((D_in, G + 2 * k + 1), dtype=np.float32)
     _mlx_kans_c.compute_adaptive_grid(
         x_np, out_grid, int(B), int(D_in), int(G), int(k), float(grid_eps), float(margin)
@@ -140,6 +192,10 @@ def fit_bspline_coeffs(
     ridge_lambda: float = 1e-5,
 ) -> mx.array:
     """Refit B-spline coefficients [D_out, D_in, G_new + k] via fp64 Cholesky in C."""
+    if G_new < 1 or k < 1 or k > 15:
+        raise ValueError(f"G_new must be >= 1 and k in [1, 15], got G_new={G_new}, k={k}.")
+    if not (math.isfinite(float(ridge_lambda)) and float(ridge_lambda) >= 0.0):
+        raise ValueError(f"ridge_lambda must be finite and >= 0, got {ridge_lambda}.")
     x_np = _to_f32_np(x)
     if x_np.ndim < 2:
         raise ValueError(f"x must have ndim >= 2, got shape {x_np.shape}.")
@@ -152,10 +208,11 @@ def fit_bspline_coeffs(
         y_np = y_np.reshape(-1, y_np.shape[-2], y_np.shape[-1])
     g_np = _to_f32_np(new_grid)
     B, D_in = x_np.shape
-    if y_np.shape[0] != B or y_np.shape[1] != D_in:
+    if B < 1 or D_in < 1:
+        raise ValueError(f"x must be non-empty with B >= 1 and D_in >= 1, got shape {x_np.shape}.")
+    if y_np.shape[0] != B or y_np.shape[1] != D_in or y_np.shape[2] < 1:
         raise ValueError(f"y_spline shape {y_np.shape} incompatible with x shape {x_np.shape}.")
-    if g_np.shape != (D_in, G_new + 2 * k + 1):
-        raise ValueError(f"new_grid shape {g_np.shape} expected ({D_in}, {G_new + 2 * k + 1}).")
+    _validate_bspline_grid_np(g_np, D_in, G_new, k)
     D_out = y_np.shape[-1]
     out_coef = np.empty((D_out, D_in, G_new + k), dtype=np.float32)
     _mlx_kans_c.fit_bspline_coeffs(
@@ -184,6 +241,8 @@ def edge_importance(y_edges: np.ndarray | mx.array) -> Tuple[np.ndarray, np.ndar
     if ye.ndim != 3:
         raise ValueError(f"y_edges must be 3D [B, D_out, D_in], got shape {ye.shape}.")
     B, D_out, D_in = ye.shape
+    if B < 1 or D_out < 1 or D_in < 1:
+        raise ValueError(f"edge_importance: dimensions must be positive, got shape {ye.shape}.")
     l1 = np.empty((D_out, D_in), dtype=np.float32)
     l2 = np.empty((D_out, D_in), dtype=np.float32)
     _mlx_kans_c.edge_importance(ye, l1, l2, int(B), int(D_out), int(D_in))
@@ -197,7 +256,11 @@ def lut_eval_cpu(
     x_min: float,
     x_max: float,
 ) -> np.ndarray:
-    """Evaluate baked piecewise-linear LUT on CPU."""
+    """Evaluate baked piecewise-linear LUT on CPU.
+
+    Uses output-major Direct C layout: ``lut`` has shape ``[D_out, D_in, lut_size]``
+    (transpose of AMX/MLX ``[D_in, lut_size, D_out]`` via ``lut.transpose(2, 0, 1)``).
+    """
     x_np = _to_f32_np(x)
     lut_np = _to_f32_np(lut)
     b_np = _to_f32_np(bias) if bias is not None else None
@@ -205,10 +268,15 @@ def lut_eval_cpu(
         raise ValueError(f"Expected 2D x and 3D lut, got {x_np.shape} and {lut_np.shape}.")
     B, D_in = x_np.shape
     D_out, lut_in, lut_size = lut_np.shape
+    if D_in < 1 or D_out < 1:
+        raise ValueError(f"D_in and D_out must be >= 1, got D_in={D_in}, D_out={D_out}.")
     if lut_in != D_in:
         raise ValueError(f"lut dim 1 ({lut_in}) != x dim 1 ({D_in}).")
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
+    _validate_lut_f32_range(x_min, x_max, lut_size)
+    if B == 0:
+        return np.empty((0, D_out), dtype=np.float32)
     y = np.empty((B, D_out), dtype=np.float32)
     _mlx_kans_c.lut_eval_cpu(
         x_np, lut_np, b_np, y, int(B), int(D_in), int(D_out), int(lut_size),
@@ -227,7 +295,14 @@ def metal_bspline_forward(
     k: int,
     base_act: Optional[str] = "silu",
 ) -> np.ndarray:
-    """Direct Objective-C/Metal GPU execution of B-spline KAN forward."""
+    """Direct Objective-C/Metal GPU execution of B-spline KAN forward.
+
+    Uses output-major Direct Metal layout: ``w_spl`` has shape ``[D_out, D_in, G + k]``
+    and ``w_base`` has shape ``[D_out, D_in]`` (as opposed to AMX/MLX ``[D_in, K, D_out]``).
+    """
+    if G < 1 or k < 1 or k > 15:
+        raise ValueError(f"G must be >= 1 and k in [1, 15], got G={G}, k={k}.")
+    act_id_val = _act_id(base_act)
     x_np = _to_f32_np(x)
     g_np = _to_f32_np(grid)
     ws_np = _to_f32_np(w_spl)
@@ -237,16 +312,20 @@ def metal_bspline_forward(
         raise ValueError(f"Expected 2D x and 3D w_spl, got {x_np.shape} and {ws_np.shape}.")
     B, D_in = x_np.shape
     D_out = ws_np.shape[0]
+    if D_in < 1 or D_out < 1:
+        raise ValueError(f"D_in and D_out must be >= 1, got D_in={D_in}, D_out={D_out}.")
     if ws_np.shape != (D_out, D_in, G + k):
         raise ValueError(f"w_spl shape {ws_np.shape} expected ({D_out}, {D_in}, {G + k}).")
-    if g_np.shape != (D_in, G + 2 * k + 1):
-        raise ValueError(f"grid shape {g_np.shape} expected ({D_in}, {G + 2 * k + 1}).")
+    _validate_bspline_grid_np(g_np, D_in, G, k)
     if wb_np is not None and wb_np.shape != (D_out, D_in):
         raise ValueError(f"w_base shape {wb_np.shape} expected ({D_out}, {D_in}).")
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
+    if B == 0:
+        _mlx_kans_c.metal_device_info()
+        return np.empty((0, D_out), dtype=np.float32)
     y = np.empty((B, D_out), dtype=np.float32)
-    act_id = _act_id(base_act) if wb_np is not None else 0
+    act_id = act_id_val if wb_np is not None else 0
     _mlx_kans_c.metal_bspline_forward(
         x_np, g_np, ws_np, wb_np, b_np, y,
         int(B), int(D_in), int(D_out), int(G), int(k), int(act_id)
@@ -261,7 +340,11 @@ def metal_lut_forward(
     x_min: float,
     x_max: float,
 ) -> np.ndarray:
-    """Direct Objective-C/Metal GPU execution of Baked-LUT KAN forward."""
+    """Direct Objective-C/Metal GPU execution of Baked-LUT KAN forward.
+
+    Uses output-major Direct Metal layout: ``lut`` has shape ``[D_out, D_in, lut_size]``
+    (transpose of AMX/MLX ``[D_in, lut_size, D_out]``).
+    """
     x_np = _to_f32_np(x)
     lut_np = _to_f32_np(lut)
     b_np = _to_f32_np(bias) if bias is not None else None
@@ -269,10 +352,16 @@ def metal_lut_forward(
         raise ValueError(f"Expected 2D x and 3D lut, got {x_np.shape} and {lut_np.shape}.")
     B, D_in = x_np.shape
     D_out, lut_in, lut_size = lut_np.shape
+    if D_in < 1 or D_out < 1:
+        raise ValueError(f"D_in and D_out must be >= 1, got D_in={D_in}, D_out={D_out}.")
     if lut_in != D_in:
         raise ValueError(f"lut dim 1 ({lut_in}) != x dim 1 ({D_in}).")
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
+    _validate_lut_f32_range(x_min, x_max, lut_size)
+    if B == 0:
+        _mlx_kans_c.metal_device_info()
+        return np.empty((0, D_out), dtype=np.float32)
     y = np.empty((B, D_out), dtype=np.float32)
     _mlx_kans_c.metal_lut_forward(
         x_np, lut_np, b_np, y, int(B), int(D_in), int(D_out), int(lut_size),
@@ -287,7 +376,11 @@ def metal_cheby_forward(
     bias: Optional[np.ndarray | mx.array],
     kind: int = 1,
 ) -> np.ndarray:
-    """Direct Objective-C/Metal GPU execution of Chebyshev KAN forward."""
+    """Direct Objective-C/Metal GPU execution of Chebyshev KAN forward.
+
+    Uses output-major Direct Metal layout: ``coef`` has shape ``[D_out, D_in, degree + 1]``
+    (as opposed to AMX/MLX ``[D_in, degree + 1, D_out]``).
+    """
     if kind not in (1, 2):
         raise ValueError(f"kind must be 1 or 2, got {kind}.")
     x_np = _to_f32_np(x)
@@ -297,11 +390,18 @@ def metal_cheby_forward(
         raise ValueError(f"Expected 2D x and 3D coef, got {x_np.shape} and {c_np.shape}.")
     B, D_in = x_np.shape
     D_out, c_in, K = c_np.shape
+    if D_in < 1 or D_out < 1:
+        raise ValueError(f"D_in and D_out must be >= 1, got D_in={D_in}, D_out={D_out}.")
     if c_in != D_in or K < 2:
         raise ValueError(f"coef shape {c_np.shape} incompatible with input dim {D_in}.")
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
     degree = K - 1
+    if degree > 64:
+        raise ValueError(f"degree must be in [1, 64], got {degree}.")
+    if B == 0:
+        _mlx_kans_c.metal_device_info()
+        return np.empty((0, D_out), dtype=np.float32)
     y = np.empty((B, D_out), dtype=np.float32)
     _mlx_kans_c.metal_cheby_forward(
         x_np, c_np, b_np, y, int(B), int(D_in), int(D_out), int(degree), int(kind)
@@ -333,13 +433,13 @@ def amx_bspline_forward(
     if ws_np.ndim != 3 or ws_np.shape[0] != D_in or ws_np.shape[1] != G + k or ws_np.shape[2] < 1:
         raise ValueError(f"w_spl shape {ws_np.shape} expected ({D_in}, {G + k}, D_out>=1).")
     D_out = ws_np.shape[2]
-    if g_np.shape != (D_in, G + 2 * k + 1):
-        raise ValueError(f"grid shape {g_np.shape} expected ({D_in}, {G + 2 * k + 1}).")
+    _validate_bspline_grid_np(g_np, D_in, G, k)
     if wb_np is not None and wb_np.shape != (D_in, D_out):
         raise ValueError(f"w_base shape {wb_np.shape} expected ({D_in}, {D_out}).")
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
-    act_id = _act_id(base_act) if wb_np is not None else 0
+    act_id_val = _act_id(base_act)
+    act_id = act_id_val if wb_np is not None else 0
     if B == 0:
         y = np.empty((0, D_out), dtype=np.float32)
         return y if len(orig) == 2 else y.reshape(*orig[:-1], D_out)
@@ -388,7 +488,8 @@ def amx_rbf_forward(
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
     mode_id = 0 if mode == "gaussian" else 1
-    act_id = _act_id(base_act) if wb_np is not None else 0
+    act_id_val = _act_id(base_act)
+    act_id = act_id_val if wb_np is not None else 0
     if B == 0:
         y = np.empty((0, D_out), dtype=np.float32)
         return y if len(orig) == 2 else y.reshape(*orig[:-1], D_out)
@@ -419,8 +520,8 @@ def amx_relukan_forward(
     B, D_in = x_np.shape
     if D_in < 1:
         raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
-    if G < 1 or k < 1:
-        raise ValueError(f"G and k must be >= 1, got G={G}, k={k}.")
+    if G < 1 or k < 1 or G + k >= (1 << 24):
+        raise ValueError(f"ReLU-KAN requires G >= 1, k >= 1, and G + k < {1 << 24}, got G={G}, k={k}.")
     if not (math.isfinite(float(x_min)) and math.isfinite(float(x_max)) and float(x_max) > float(x_min)):
         raise ValueError(f"x_min ({x_min}) and x_max ({x_max}) must be finite with x_max > x_min.")
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -443,7 +544,8 @@ def amx_relukan_forward(
         raise ValueError(f"w_base shape {wb_np.shape} expected ({D_in}, {D_out}).")
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
-    act_id = _act_id(base_act) if wb_np is not None else 0
+    act_id_val = _act_id(base_act)
+    act_id = act_id_val if wb_np is not None else 0
     if B == 0:
         y = np.empty((0, D_out), dtype=np.float32)
         return y if len(orig) == 2 else y.reshape(*orig[:-1], D_out)
@@ -498,9 +600,12 @@ def amx_poly_forward(
         raise ValueError(f"Jacobi parameters must satisfy float32 alpha > -1 and beta > -1, got ({alpha}, {beta}).")
     if pt_id == 5 and not (a32 > -1.0):
         raise ValueError(f"Laguerre parameter must satisfy float32 alpha > -1, got {alpha}.")
-    if pt_id == 7 and not (a32 > -0.5):
-        raise ValueError(f"Gegenbauer parameter lam must satisfy float32 lam > -0.5, got {alpha}.")
-    act_id = _act_id(base_act) if wb_np is not None else 0
+    if pt_id == 7 and not (a32 > -0.5 and a32 != 0.0):
+        raise ValueError(
+            f"Gegenbauer parameter lam must satisfy float32 lam > -0.5 and lam != 0.0, got {alpha}."
+        )
+    act_id_val = _act_id(base_act)
+    act_id = act_id_val if wb_np is not None else 0
     if B == 0:
         y = np.empty((0, D_out), dtype=np.float32)
         return y if len(orig) == 2 else y.reshape(*orig[:-1], D_out)
@@ -536,7 +641,8 @@ def amx_fourier_forward(
         raise ValueError(f"w_base shape {wb_np.shape} expected ({D_in}, {D_out}).")
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
-    act_id = _act_id(base_act) if wb_np is not None else 0
+    act_id_val = _act_id(base_act)
+    act_id = act_id_val if wb_np is not None else 0
     if B == 0:
         y = np.empty((0, D_out), dtype=np.float32)
         return y if len(orig) == 2 else y.reshape(*orig[:-1], D_out)
@@ -608,23 +714,8 @@ def amx_lut_forward(
         raise ValueError(f"Input feature dim must be >= 1, got {D_in}.")
     if lut_np.ndim != 3 or lut_np.shape[0] != D_in or lut_np.shape[1] < 2 or lut_np.shape[2] < 1:
         raise ValueError(f"lut shape {lut_np.shape} expected ({D_in}, L>=2, D_out>=1).")
-    if not (math.isfinite(float(x_min)) and math.isfinite(float(x_max)) and float(x_max) > float(x_min)):
-        raise ValueError(f"x_min ({x_min}) and x_max ({x_max}) must be finite with x_max > x_min.")
     lut_size = lut_np.shape[1]
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        lo32 = float(np.float32(float(x_min)))
-        hi32 = float(np.float32(float(x_max)))
-        x_mid32 = float(np.float32(0.5 * (float(x_min) + float(x_max))))
-        scale32 = float(np.float32(float(lut_size - 1) / (float(x_max) - float(x_min))))
-    if not (
-        math.isfinite(lo32)
-        and math.isfinite(hi32)
-        and hi32 > lo32
-        and math.isfinite(x_mid32)
-        and math.isfinite(scale32)
-        and scale32 > 0.0
-    ):
-        raise ValueError(f"LUT range ({x_min}, {x_max}) with L={lut_size} is not representable in float32.")
+    _validate_lut_f32_range(x_min, x_max, lut_size)
     D_out = lut_np.shape[2]
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
@@ -673,7 +764,8 @@ def amx_wav_forward(
     if b_np is not None and b_np.shape != (D_out,):
         raise ValueError(f"bias shape {b_np.shape} expected ({D_out},).")
     wtype_id = WAVELET_NAME_TO_ID[wavelet]
-    act_id = _act_id(base_act) if wb_np is not None else 0
+    act_id_val = _act_id(base_act)
+    act_id = act_id_val if wb_np is not None else 0
     if B == 0:
         y = np.empty((0, D_out), dtype=np.float32)
         return y if len(orig) == 2 else y.reshape(*orig[:-1], D_out)

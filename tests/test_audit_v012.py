@@ -210,8 +210,9 @@ def test_relukan_eval_edges_inf_nan_parity(base_act):
     mx.eval(eg)
     eg_np = np.asarray(eg)
     if base_act is None:
-        assert np.all(np.isfinite(eg_np))
-        assert np.all(eg_np[:, :5, :] == 0.0)
+        assert np.all(eg_np[:, :4, :] == 0.0)
+        assert np.all(np.isnan(eg_np[:, 4, :]))
+        assert np.all(np.isfinite(eg_np[:, 5, :]))
 
 
 @pytest.mark.parametrize("norm", [None, "layernorm", "rmsnorm"])

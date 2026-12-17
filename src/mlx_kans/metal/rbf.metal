@@ -342,7 +342,9 @@ inline float4 rbf_dphi_du4(float4 u) {
         float dphi_du = rbf_dphi_du<MODE>(u, phi);
         float grad = float(dbasis[bd * size_t(G) + size_t(g)]) * dphi_du;
         acc_c = metal::fma(grad, -isc, acc_c);
-        acc_s = metal::fma(grad, diff, acc_s);
+        if (grad != 0.0f || !metal::isinf(diff)) {
+            acc_s = metal::fma(grad, diff, acc_s);
+        }
     }
     metal::atomic_fetch_add_explicit(&dcenters[c_idx], acc_c, metal::memory_order_relaxed);
     metal::atomic_fetch_add_explicit(&dinv_scale[c_idx], acc_s, metal::memory_order_relaxed);

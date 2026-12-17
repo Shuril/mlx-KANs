@@ -44,6 +44,17 @@ typedef struct {
 /* 1. B-Spline Math, Adaptive Grid & Cholesky Ridge Least Squares (C + NEON) */
 
 /**
+ * Validate B-spline knot grid [D_in, G + 2*k + 1]:
+ * all knots finite, non-decreasing per feature, and non-degenerate active domain t[G+k] > t[k].
+ */
+mlx_kans_status_t mlx_kans_validate_bspline_grid(
+    const float* grid,
+    int32_t D_in,
+    int32_t G,
+    int32_t k
+);
+
+/**
  * Evaluate full B-spline basis matrix B(x) on CPU (ARM64 NEON accelerated).
  *
  * @param x        Input samples [B, D_in], row-major float32
@@ -154,7 +165,15 @@ mlx_kans_status_t mlx_kans_lut_eval_cpu(
     float x_max
 );
 
-/* 4. Direct Native Metal GPU Runtime (Objective-C + Metal API) */
+/* 4. Direct Native Metal GPU Runtime (Objective-C + Metal API)
+ *
+ * NOTE ON WEIGHT LAYOUTS:
+ * Direct C / Metal functions (`mlx_kans_lut_eval_cpu`, `mlx_kans_metal_bspline_forward`,
+ * `mlx_kans_metal_lut_forward`, `mlx_kans_metal_cheby_forward`) use output-major layouts:
+ *   w_spl/lut/coef: [D_out, D_in, K], w_base: [D_out, D_in].
+ * AMX / MLX layer functions (`mlx_kans_amx_*_forward`) use input-major layouts:
+ *   w_spl/lut/w_poly: [D_in, K, D_out], w_base: [D_in, D_out].
+ */
 
 typedef struct {
     char device_name[128];
@@ -299,7 +318,7 @@ mlx_kans_status_t mlx_kans_amx_relukan_forward(
 
 /** Unified Orthogonal/Classical Polynomial KAN forward via 3-reg streaming + AMX.
  * poly_type: 0=cheby1, 1=cheby2, 2=jacobi, 3=hermite_prob, 4=hermite_phys,
- *            5=laguerre, 6=bernstein. */
+ *            5=laguerre, 6=bernstein, 7=gegenbauer. */
 mlx_kans_status_t mlx_kans_amx_poly_forward(
     const float* x,
     const float* w_poly,

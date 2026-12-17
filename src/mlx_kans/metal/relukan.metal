@@ -18,13 +18,15 @@
     if (d >= D_in || b >= B) return;
 
     float x_min = params[0];
-    float h = params[1];
     float inv_h = params[2];
-    float inv_W = params[3];
 
     size_t bd = size_t(b) * size_t(D_in) + size_t(d);
     device T* out = basis + bd * size_t(K);
     float xv = float(x[bd]);
+    if (metal::isnan(xv)) {
+        for (int i = 0; i < K; ++i) out[i] = T(xv);
+        return;
+    }
     float pos = (xv - x_min) * inv_h;
     if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
         int i0 = int(metal::floor(pos));
@@ -78,7 +80,6 @@
     if (d >= D_in || b >= B) return;
 
     float x_min = params[0];
-    float h = params[1];
     float inv_h = params[2];
     float inv_W = params[3];
 
@@ -86,7 +87,9 @@
     float xv = float(x[bd]);
     float pos = (xv - x_min) * inv_h;
     float acc = 0.0f;
-    if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
+    if (metal::isnan(xv)) {
+        acc = xv;
+    } else if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
         int i0 = int(metal::floor(pos));
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
@@ -122,15 +125,17 @@
     if (d >= D_in || b >= B) return;
 
     float x_min = params[0];
-    float h = params[1];
     float inv_h = params[2];
-    float inv_W = params[3];
 
     size_t bd = size_t(b) * size_t(D_in) + size_t(d);
     float xv = float(x[bd]);
     act_x[bd] = T(kan_base_act<ACT>(xv));
 
     device T* out = basis + bd * size_t(K);
+    if (metal::isnan(xv)) {
+        for (int i = 0; i < K; ++i) out[i] = T(xv);
+        return;
+    }
     float pos = (xv - x_min) * inv_h;
     if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
         int i0 = int(metal::floor(pos));
@@ -184,7 +189,6 @@
     if (d >= D_in || b >= B) return;
 
     float x_min = params[0];
-    float h = params[1];
     float inv_h = params[2];
     float inv_W = params[3];
 
@@ -192,7 +196,9 @@
     float xv = float(x[bd]);
     float pos = (xv - x_min) * inv_h;
     float acc = float(dact_x[bd]) * kan_base_act_deriv<ACT>(xv);
-    if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
+    if (metal::isnan(xv)) {
+        acc = xv;
+    } else if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
         int i0 = int(metal::floor(pos));
         int i_start = metal::max(0, i0);
         int i_end = metal::min(K - 1, i0 + K_PHASE);
@@ -229,9 +235,7 @@
     if (o0 >= D_out || b >= B) return;
 
     float x_min = params[0];
-    float h = params[1];
     float inv_h = params[2];
-    float inv_W = params[3];
 
     int rem = metal::min(4, D_out - o0);
     float acc0 = (HAS_BIAS && rem > 0) ? float(bias[o0]) : 0.0f;
@@ -249,7 +253,9 @@
                 acc = metal::fma(kan_load_f4(w_base + size_t(d) * size_t(D_out) + size_t(o0)), float4(act_v), acc);
             }
             float pos = (xv - x_min) * inv_h;
-            if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
+            if (metal::isnan(xv)) {
+                acc += float4(xv);
+            } else if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
                 int i0 = int(metal::floor(pos));
                 int i_start = metal::max(0, i0);
                 int i_end = metal::min(K - 1, i0 + K_PHASE);
@@ -279,7 +285,9 @@
                 acc3 = metal::fma(float(w_base[wb_off + 3]), act_v, acc3);
             }
             float pos = (xv - x_min) * inv_h;
-            if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
+            if (metal::isnan(xv)) {
+                acc0 += xv; acc1 += xv; acc2 += xv; acc3 += xv;
+            } else if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
                 int i0 = int(metal::floor(pos));
                 int i_start = metal::max(0, i0);
                 int i_end = metal::min(K - 1, i0 + K_PHASE);
@@ -316,7 +324,11 @@
                 if (rem > 2) acc2 = metal::fma(float(w_base[wb_off + 2]), act_v, acc2);
             }
             float pos = (xv - x_min) * inv_h;
-            if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
+            if (metal::isnan(xv)) {
+                if (rem > 0) acc0 += xv;
+                if (rem > 1) acc1 += xv;
+                if (rem > 2) acc2 += xv;
+            } else if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
                 int i0 = int(metal::floor(pos));
                 int i_start = metal::max(0, i0);
                 int i_end = metal::min(K - 1, i0 + K_PHASE);

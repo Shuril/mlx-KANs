@@ -156,8 +156,9 @@ def run_layer_benchmarks(Din: int = 64, Dout: int = 64, G: int = 8, k: int = 3) 
         t_mlp_fb = bench_mlx(lambda: g_mlp(mlp, x_mx))
 
         # 6. efficient-kan (CPU & MPS)
+        torch_devs = ("cpu", "mps") if torch.backends.mps.is_available() else ("cpu",)
         eff_res = {}
-        for dev in ("cpu", "mps"):
+        for dev in torch_devs:
             m_eff = EffKANLinear(Din, Dout, grid_size=G, spline_order=k).to(dev)
             xt = torch.from_numpy(x_np).to(dev)
             with torch.no_grad():
@@ -173,7 +174,7 @@ def run_layer_benchmarks(Din: int = 64, Dout: int = 64, G: int = 8, k: int = 3) 
 
         # 7. pykan (CPU & MPS, symbolic_enabled=False для честного численного замера)
         pykan_res = {}
-        for dev in ("cpu", "mps"):
+        for dev in torch_devs:
             print(f"    -> pykan ({dev.upper()}), B={B}...", flush=True)
             m_pk = PyKAN(
                 width=[Din, Dout],
@@ -196,18 +197,21 @@ def run_layer_benchmarks(Din: int = 64, Dout: int = 64, G: int = 8, k: int = 3) 
             tfb = bench_torch(pk_fb, dev, warmup=2, iters=iters_pk)
             pykan_res[dev] = (tf, tfb)
 
-        results[f"B={B}"] = {
+        row = {
             "mlx-KANs (Metal)": {"fwd_ms": t_fwd, "fb_ms": t_fb},
             "mlx-KANs (LUT fp32)": {"fwd_ms": t_lut32, "fb_ms": None},
             "mlx-KANs (LUT fp16)": {"fwd_ms": t_lut16, "fb_ms": None},
             "mlx-KANs (CPU AMX)": {"fwd_ms": t_amx, "fb_ms": None},
             "Naive pure-MLX": {"fwd_ms": t_naive_fwd, "fb_ms": t_naive_fb},
-            "efficient-kan (MPS)": {"fwd_ms": eff_res["mps"][0], "fb_ms": eff_res["mps"][1]},
-            "efficient-kan (CPU)": {"fwd_ms": eff_res["cpu"][0], "fb_ms": eff_res["cpu"][1]},
-            "pykan (MPS)": {"fwd_ms": pykan_res["mps"][0], "fb_ms": pykan_res["mps"][1]},
-            "pykan (CPU)": {"fwd_ms": pykan_res["cpu"][0], "fb_ms": pykan_res["cpu"][1]},
-            "MLX MLP (ref)": {"fwd_ms": t_mlp_fwd, "fb_ms": t_mlp_fb},
         }
+        if "mps" in eff_res:
+            row["efficient-kan (MPS)"] = {"fwd_ms": eff_res["mps"][0], "fb_ms": eff_res["mps"][1]}
+        row["efficient-kan (CPU)"] = {"fwd_ms": eff_res["cpu"][0], "fb_ms": eff_res["cpu"][1]}
+        if "mps" in pykan_res:
+            row["pykan (MPS)"] = {"fwd_ms": pykan_res["mps"][0], "fb_ms": pykan_res["mps"][1]}
+        row["pykan (CPU)"] = {"fwd_ms": pykan_res["cpu"][0], "fb_ms": pykan_res["cpu"][1]}
+        row["MLX MLP (ref)"] = {"fwd_ms": t_mlp_fwd, "fb_ms": t_mlp_fb}
+        results[f"B={B}"] = row
     return results
 
 
@@ -241,7 +245,9 @@ def run_e2e_training_comparison(steps: int = 150) -> list[dict]:
     e2e.append({"lib": "mlx-KANs (Metal)", "time_s": dt, "mse": mse})
 
     # 2. efficient-kan (CPU & MPS)
-    for dev, label in [("mps", "efficient-kan (MPS)"), ("cpu", "efficient-kan (CPU)")]:
+    has_mps = torch.backends.mps.is_available()
+    eff_targets = [("mps", "efficient-kan (MPS)"), ("cpu", "efficient-kan (CPU)")] if has_mps else [("cpu", "efficient-kan (CPU)")]
+    for dev, label in eff_targets:
         torch.manual_seed(42)
         xt = torch.from_numpy(x_np).to(dev)
         yt = torch.from_numpy(y_np).to(dev)
@@ -265,7 +271,8 @@ def run_e2e_training_comparison(steps: int = 150) -> list[dict]:
         e2e.append({"lib": label, "time_s": dt, "mse": mse})
 
     # 3. pykan (CPU & MPS, symbolic_enabled=False)
-    for dev, label in [("cpu", "pykan (CPU)"), ("mps", "pykan (MPS)")]:
+    pk_targets = [("cpu", "pykan (CPU)"), ("mps", "pykan (MPS)")] if has_mps else [("cpu", "pykan (CPU)")]
+    for dev, label in pk_targets:
         torch.manual_seed(42)
         xt = torch.from_numpy(x_np).to(dev)
         yt = torch.from_numpy(y_np).to(dev)
@@ -305,15 +312,17 @@ def plot_comparison(layer_res: dict, e2e_res: list[dict], device_name: str) -> P
     ax = axes[0]
     b128 = layer_res["B=128"]
     order_fwd = [
-        "mlx-KANs (LUT fp16)",
-        "mlx-KANs (LUT fp32)",
-        "mlx-KANs (Metal)",
-        "mlx-KANs (CPU AMX)",
-        "Naive pure-MLX",
-        "efficient-kan (CPU)",
-        "efficient-kan (MPS)",
-        "pykan (CPU)",
-        "pykan (MPS)",
+        k for k in [
+            "mlx-KANs (LUT fp16)",
+            "mlx-KANs (LUT fp32)",
+            "mlx-KANs (Metal)",
+            "mlx-KANs (CPU AMX)",
+            "Naive pure-MLX",
+            "efficient-kan (CPU)",
+            "efficient-kan (MPS)",
+            "pykan (CPU)",
+            "pykan (MPS)",
+        ] if k in b128
     ]
     vals_fwd = [b128[k]["fwd_ms"] for k in order_fwd]
     colors_fwd = [
@@ -336,12 +345,14 @@ def plot_comparison(layer_res: dict, e2e_res: list[dict], device_name: str) -> P
     # Panel 2: Forward + Backward B=128
     ax = axes[1]
     order_fb = [
-        "mlx-KANs (Metal)",
-        "Naive pure-MLX",
-        "efficient-kan (CPU)",
-        "efficient-kan (MPS)",
-        "pykan (CPU)",
-        "pykan (MPS)",
+        k for k in [
+            "mlx-KANs (Metal)",
+            "Naive pure-MLX",
+            "efficient-kan (CPU)",
+            "efficient-kan (MPS)",
+            "pykan (CPU)",
+            "pykan (MPS)",
+        ] if k in b128
     ]
     vals_fb = [b128[k]["fb_ms"] for k in order_fb]
     colors_fb = [

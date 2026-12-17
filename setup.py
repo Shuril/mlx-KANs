@@ -52,6 +52,8 @@ if sys.platform == "darwin":
     ]
 else:
     extra_compile_args.append("-DMLX_KANS_HAS_METAL=0")
+    if sys.platform != "win32":
+        extra_link_args.append("-lm")
 
 ext_modules = [
     Extension(
@@ -65,7 +67,7 @@ ext_modules = [
 
 setup(
     name="mlx-KANs",
-    version="0.1.3",
+    version="0.1.4",
     packages=find_packages(where="src"),
     package_dir={"": "src"},
     package_data={"mlx_kans": ["metal/*.metal", "py.typed"]},

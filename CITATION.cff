@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "mlx-KANs: A Metal- and Accelerate-Backed Library for Kolmogorov-Arnold Networks on Apple Silicon"
+message: "If you use mlx-KANs in your research, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: Alexander
+    family-names: Alferov
+    orcid: "https://orcid.org/0009-0007-5597-8304"
+    email: "a7591196357@gmail.com"
+repository-code: "https://github.com/Shuril/mlx-KANs"
+url: "https://github.com/Shuril/mlx-KANs"
+license: MIT
+version: "0.1.4"
+date-released: "2026-12-17"
+keywords:
+  - mlx
+  - apple-silicon
+  - metal
+  - kan
+  - kolmogorov-arnold-networks
+  - scientific-machine-learning
+  - accelerate

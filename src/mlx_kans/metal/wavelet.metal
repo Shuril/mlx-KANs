@@ -60,8 +60,7 @@ inline float eval_wavelet_deriv(float t) {
         } else {
             float cu, su;
             su = metal::sincos(u, cu);
-            float inv_u = 1.0f / u;
-            return two_pi * (u * cu - su) * (inv_u * inv_u);
+            return (two_pi / u) * (cu - su / u);
         }
     }
 }
@@ -103,18 +102,24 @@ inline void eval_wavelet(float t, thread float& psi, thread float& dpsi) {
         } else {
             float cu, su;
             su = metal::sincos(u, cu);
-            float inv_u = 1.0f / u;
-            psi = su * inv_u;
-            dpsi = two_pi * (u * cu - su) * (inv_u * inv_u);
+            psi = su / u;
+            dpsi = (two_pi / u) * (cu - psi);
         }
     }
 }
 
-inline float safe_inv_scale(float s) {
+inline float safe_scale(float s) {
     if (metal::isnan(s)) return s;
     float abs_s = metal::fabs(s);
-    float s_safe = (abs_s > 1e-5f) ? s : ((s >= 0.0f) ? 1e-5f : -1e-5f);
-    return 1.0f / s_safe;
+    return (abs_s > 1e-5f) ? s : ((s >= 0.0f) ? 1e-5f : -1e-5f);
+}
+
+inline float wavelet_arg(float diff, float s_safe, float inv_s) {
+    return (metal::fabs(s_safe) > 1e37f) ? (diff / s_safe) : (diff * inv_s);
+}
+
+inline float wavelet_w_div_s(float w, float s_safe, float inv_s) {
+    return (metal::fabs(s_safe) > 1e37f) ? (w / s_safe) : (w * inv_s);
 }
 
 // @kernel: wavkan_fwd_fused
@@ -172,29 +177,31 @@ inline float safe_inv_scale(float s) {
             float4 sv = aligned4
                 ? kan_load_f4(scale + idx)
                 : float4(float(scale[idx]), float(scale[idx + 1]), float(scale[idx + 2]), float(scale[idx + 3]));
-            float is0 = safe_inv_scale(sv.x), is1 = safe_inv_scale(sv.y);
-            float is2 = safe_inv_scale(sv.z), is3 = safe_inv_scale(sv.w);
+            float ss0 = safe_scale(sv.x), ss1 = safe_scale(sv.y);
+            float ss2 = safe_scale(sv.z), ss3 = safe_scale(sv.w);
+            float is0 = 1.0f / ss0, is1 = 1.0f / ss1;
+            float is2 = 1.0f / ss2, is3 = 1.0f / ss3;
 
             a0 = metal::fma(ww, float4(
-                eval_wavelet_fwd<WTYPE>((x0 - mv.x) * is0),
-                eval_wavelet_fwd<WTYPE>((x0 - mv.y) * is1),
-                eval_wavelet_fwd<WTYPE>((x0 - mv.z) * is2),
-                eval_wavelet_fwd<WTYPE>((x0 - mv.w) * is3)), a0);
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - mv.x, ss0, is0)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - mv.y, ss1, is1)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - mv.z, ss2, is2)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - mv.w, ss3, is3))), a0);
             a1 = metal::fma(ww, float4(
-                eval_wavelet_fwd<WTYPE>((x1 - mv.x) * is0),
-                eval_wavelet_fwd<WTYPE>((x1 - mv.y) * is1),
-                eval_wavelet_fwd<WTYPE>((x1 - mv.z) * is2),
-                eval_wavelet_fwd<WTYPE>((x1 - mv.w) * is3)), a1);
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - mv.x, ss0, is0)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - mv.y, ss1, is1)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - mv.z, ss2, is2)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - mv.w, ss3, is3))), a1);
             a2 = metal::fma(ww, float4(
-                eval_wavelet_fwd<WTYPE>((x2 - mv.x) * is0),
-                eval_wavelet_fwd<WTYPE>((x2 - mv.y) * is1),
-                eval_wavelet_fwd<WTYPE>((x2 - mv.z) * is2),
-                eval_wavelet_fwd<WTYPE>((x2 - mv.w) * is3)), a2);
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x2 - mv.x, ss0, is0)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x2 - mv.y, ss1, is1)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x2 - mv.z, ss2, is2)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x2 - mv.w, ss3, is3))), a2);
             a3 = metal::fma(ww, float4(
-                eval_wavelet_fwd<WTYPE>((x3 - mv.x) * is0),
-                eval_wavelet_fwd<WTYPE>((x3 - mv.y) * is1),
-                eval_wavelet_fwd<WTYPE>((x3 - mv.z) * is2),
-                eval_wavelet_fwd<WTYPE>((x3 - mv.w) * is3)), a3);
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x3 - mv.x, ss0, is0)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x3 - mv.y, ss1, is1)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x3 - mv.z, ss2, is2)),
+                eval_wavelet_fwd<WTYPE>(wavelet_arg(x3 - mv.w, ss3, is3))), a3);
         }
         size_t y_off = size_t(b0) * size_t(D_out) + size_t(o0);
         if (aligned4) {
@@ -230,18 +237,20 @@ inline float safe_inv_scale(float s) {
             float ww2 = float(w_wav[idx + 2]), ww3 = float(w_wav[idx + 3]);
             float m0 = float(mu[idx]), m1 = float(mu[idx + 1]);
             float m2 = float(mu[idx + 2]), m3 = float(mu[idx + 3]);
-            float is0 = safe_inv_scale(float(scale[idx])), is1 = safe_inv_scale(float(scale[idx + 1]));
-            float is2 = safe_inv_scale(float(scale[idx + 2])), is3 = safe_inv_scale(float(scale[idx + 3]));
+            float ss0 = safe_scale(float(scale[idx])), ss1 = safe_scale(float(scale[idx + 1]));
+            float ss2 = safe_scale(float(scale[idx + 2])), ss3 = safe_scale(float(scale[idx + 3]));
+            float is0 = 1.0f / ss0, is1 = 1.0f / ss1;
+            float is2 = 1.0f / ss2, is3 = 1.0f / ss3;
 
-            a00 = metal::fma(ww0, eval_wavelet_fwd<WTYPE>((x0 - m0) * is0), a00);
-            a01 = metal::fma(ww1, eval_wavelet_fwd<WTYPE>((x0 - m1) * is1), a01);
-            a02 = metal::fma(ww2, eval_wavelet_fwd<WTYPE>((x0 - m2) * is2), a02);
-            a03 = metal::fma(ww3, eval_wavelet_fwd<WTYPE>((x0 - m3) * is3), a03);
+            a00 = metal::fma(ww0, eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - m0, ss0, is0)), a00);
+            a01 = metal::fma(ww1, eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - m1, ss1, is1)), a01);
+            a02 = metal::fma(ww2, eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - m2, ss2, is2)), a02);
+            a03 = metal::fma(ww3, eval_wavelet_fwd<WTYPE>(wavelet_arg(x0 - m3, ss3, is3)), a03);
 
-            a10 = metal::fma(ww0, eval_wavelet_fwd<WTYPE>((x1 - m0) * is0), a10);
-            a11 = metal::fma(ww1, eval_wavelet_fwd<WTYPE>((x1 - m1) * is1), a11);
-            a12 = metal::fma(ww2, eval_wavelet_fwd<WTYPE>((x1 - m2) * is2), a12);
-            a13 = metal::fma(ww3, eval_wavelet_fwd<WTYPE>((x1 - m3) * is3), a13);
+            a10 = metal::fma(ww0, eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - m0, ss0, is0)), a10);
+            a11 = metal::fma(ww1, eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - m1, ss1, is1)), a11);
+            a12 = metal::fma(ww2, eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - m2, ss2, is2)), a12);
+            a13 = metal::fma(ww3, eval_wavelet_fwd<WTYPE>(wavelet_arg(x1 - m3, ss3, is3)), a13);
         }
         size_t y_off = size_t(b0) * size_t(D_out) + size_t(o0);
         y[y_off] = T(a00); y[y_off + 1] = T(a01); y[y_off + 2] = T(a02); y[y_off + 3] = T(a03);
@@ -263,10 +272,10 @@ inline float safe_inv_scale(float s) {
                         acc2 = metal::fma(float(w_base[idx + 2]), act_v, acc2);
                         acc3 = metal::fma(float(w_base[idx + 3]), act_v, acc3);
                     }
-                    acc0 = metal::fma(float(w_wav[idx]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx])) * safe_inv_scale(float(scale[idx]))), acc0);
-                    acc1 = metal::fma(float(w_wav[idx + 1]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 1])) * safe_inv_scale(float(scale[idx + 1]))), acc1);
-                    acc2 = metal::fma(float(w_wav[idx + 2]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 2])) * safe_inv_scale(float(scale[idx + 2]))), acc2);
-                    acc3 = metal::fma(float(w_wav[idx + 3]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 3])) * safe_inv_scale(float(scale[idx + 3]))), acc3);
+                    acc0 = metal::fma(float(w_wav[idx]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx])) / safe_scale(float(scale[idx]))), acc0);
+                    acc1 = metal::fma(float(w_wav[idx + 1]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 1])) / safe_scale(float(scale[idx + 1]))), acc1);
+                    acc2 = metal::fma(float(w_wav[idx + 2]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 2])) / safe_scale(float(scale[idx + 2]))), acc2);
+                    acc3 = metal::fma(float(w_wav[idx + 3]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 3])) / safe_scale(float(scale[idx + 3]))), acc3);
                 }
                 size_t y_off = size_t(b) * size_t(D_out) + size_t(o0);
                 y[y_off] = T(acc0); y[y_off + 1] = T(acc1); y[y_off + 2] = T(acc2); y[y_off + 3] = T(acc3);
@@ -280,9 +289,9 @@ inline float safe_inv_scale(float s) {
                         if (rem_o > 1) acc1 = metal::fma(float(w_base[idx + 1]), act_v, acc1);
                         if (rem_o > 2) acc2 = metal::fma(float(w_base[idx + 2]), act_v, acc2);
                     }
-                    if (rem_o > 0) acc0 = metal::fma(float(w_wav[idx]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx])) * safe_inv_scale(float(scale[idx]))), acc0);
-                    if (rem_o > 1) acc1 = metal::fma(float(w_wav[idx + 1]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 1])) * safe_inv_scale(float(scale[idx + 1]))), acc1);
-                    if (rem_o > 2) acc2 = metal::fma(float(w_wav[idx + 2]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 2])) * safe_inv_scale(float(scale[idx + 2]))), acc2);
+                    if (rem_o > 0) acc0 = metal::fma(float(w_wav[idx]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx])) / safe_scale(float(scale[idx]))), acc0);
+                    if (rem_o > 1) acc1 = metal::fma(float(w_wav[idx + 1]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 1])) / safe_scale(float(scale[idx + 1]))), acc1);
+                    if (rem_o > 2) acc2 = metal::fma(float(w_wav[idx + 2]), eval_wavelet_fwd<WTYPE>((xv - float(mu[idx + 2])) / safe_scale(float(scale[idx + 2]))), acc2);
                 }
                 size_t y_off = size_t(b) * size_t(D_out) + size_t(o0);
                 if (rem_o > 0) y[y_off] = T(acc0);
@@ -332,15 +341,16 @@ inline float safe_inv_scale(float s) {
     if (rem == 4) {
         for (int o = lane; o < D_out; o += 32) {
             size_t idx = d_off + size_t(o);
-            float inv_s = safe_inv_scale(float(scale[idx]));
-            float ww_is = float(w_wav[idx]) * inv_s;
+            float s_safe = safe_scale(float(scale[idx]));
+            float inv_s = 1.0f / s_safe;
+            float ww_is = wavelet_w_div_s(float(w_wav[idx]), s_safe, inv_s);
             float m = float(mu[idx]);
             float wb = (ACT > 0) ? float(w_base[idx]) : 0.0f;
 
-            float ld0 = ww_is * eval_wavelet_deriv<WTYPE>((xv0 - m) * inv_s);
-            float ld1 = ww_is * eval_wavelet_deriv<WTYPE>((xv1 - m) * inv_s);
-            float ld2 = ww_is * eval_wavelet_deriv<WTYPE>((xv2 - m) * inv_s);
-            float ld3 = ww_is * eval_wavelet_deriv<WTYPE>((xv3 - m) * inv_s);
+            float ld0 = ww_is * eval_wavelet_deriv<WTYPE>(wavelet_arg(xv0 - m, s_safe, inv_s));
+            float ld1 = ww_is * eval_wavelet_deriv<WTYPE>(wavelet_arg(xv1 - m, s_safe, inv_s));
+            float ld2 = ww_is * eval_wavelet_deriv<WTYPE>(wavelet_arg(xv2 - m, s_safe, inv_s));
+            float ld3 = ww_is * eval_wavelet_deriv<WTYPE>(wavelet_arg(xv3 - m, s_safe, inv_s));
             if (ACT > 0) {
                 ld0 = metal::fma(wb, bd0, ld0);
                 ld1 = metal::fma(wb, bd1, ld1);
@@ -365,21 +375,22 @@ inline float safe_inv_scale(float s) {
     } else {
         for (int o = lane; o < D_out; o += 32) {
             size_t idx = d_off + size_t(o);
-            float inv_s = safe_inv_scale(float(scale[idx]));
-            float ww_is = float(w_wav[idx]) * inv_s;
+            float s_safe = safe_scale(float(scale[idx]));
+            float inv_s = 1.0f / s_safe;
+            float ww_is = wavelet_w_div_s(float(w_wav[idx]), s_safe, inv_s);
             float m = float(mu[idx]);
             float wb = (ACT > 0) ? float(w_base[idx]) : 0.0f;
 
-            float ld0 = ww_is * eval_wavelet_deriv<WTYPE>((xv0 - m) * inv_s);
+            float ld0 = ww_is * eval_wavelet_deriv<WTYPE>(wavelet_arg(xv0 - m, s_safe, inv_s));
             if (ACT > 0) ld0 = metal::fma(wb, bd0, ld0);
             p0 = metal::fma(float(dy0[o]), ld0, p0);
             if (rem > 1) {
-                float ld1 = ww_is * eval_wavelet_deriv<WTYPE>((xv1 - m) * inv_s);
+                float ld1 = ww_is * eval_wavelet_deriv<WTYPE>(wavelet_arg(xv1 - m, s_safe, inv_s));
                 if (ACT > 0) ld1 = metal::fma(wb, bd1, ld1);
                 p1 = metal::fma(float(dy1[o]), ld1, p1);
             }
             if (rem > 2) {
-                float ld2 = ww_is * eval_wavelet_deriv<WTYPE>((xv2 - m) * inv_s);
+                float ld2 = ww_is * eval_wavelet_deriv<WTYPE>(wavelet_arg(xv2 - m, s_safe, inv_s));
                 if (ACT > 0) ld2 = metal::fma(wb, bd2, ld2);
                 p2 = metal::fma(float(dy2[o]), ld2, p2);
             }
@@ -429,8 +440,10 @@ inline float safe_inv_scale(float s) {
         bool c1 = !metal::isnan(rsv.y) && (metal::fabs(rsv.y) <= 1e-5f);
         bool c2 = !metal::isnan(rsv.z) && (metal::fabs(rsv.z) <= 1e-5f);
         bool c3 = !metal::isnan(rsv.w) && (metal::fabs(rsv.w) <= 1e-5f);
-        float is0 = safe_inv_scale(rsv.x), is1 = safe_inv_scale(rsv.y), is2 = safe_inv_scale(rsv.z), is3 = safe_inv_scale(rsv.w);
-        float wi0 = wv.x * is0, wi1 = wv.y * is1, wi2 = wv.z * is2, wi3 = wv.w * is3;
+        float ss0 = safe_scale(rsv.x), ss1 = safe_scale(rsv.y), ss2 = safe_scale(rsv.z), ss3 = safe_scale(rsv.w);
+        float is0 = 1.0f / ss0, is1 = 1.0f / ss1, is2 = 1.0f / ss2, is3 = 1.0f / ss3;
+        float wi0 = wavelet_w_div_s(wv.x, ss0, is0), wi1 = wavelet_w_div_s(wv.y, ss1, is1);
+        float wi2 = wavelet_w_div_s(wv.z, ss2, is2), wi3 = wavelet_w_div_s(wv.w, ss3, is3);
 
         float aw0 = 0.0f, aw1 = 0.0f, aw2 = 0.0f, aw3 = 0.0f;
         float am0 = 0.0f, am1 = 0.0f, am2 = 0.0f, am3 = 0.0f;
@@ -443,7 +456,8 @@ inline float safe_inv_scale(float s) {
                 ? kan_load_f4(dy + dy_off)
                 : float4(float(dy[dy_off]), float(dy[dy_off + 1]), float(dy[dy_off + 2]), float(dy[dy_off + 3]));
 
-            float t0 = (xv - mv.x) * is0, t1 = (xv - mv.y) * is1, t2 = (xv - mv.z) * is2, t3 = (xv - mv.w) * is3;
+            float t0 = wavelet_arg(xv - mv.x, ss0, is0), t1 = wavelet_arg(xv - mv.y, ss1, is1);
+            float t2 = wavelet_arg(xv - mv.z, ss2, is2), t3 = wavelet_arg(xv - mv.w, ss3, is3);
             float p0, dp0, p1, dp1, p2, dp2, p3, dp3;
             eval_wavelet<WTYPE>(t0, p0, dp0);
             eval_wavelet<WTYPE>(t1, p1, dp1);
@@ -457,10 +471,10 @@ inline float safe_inv_scale(float s) {
 
             float gd0 = gv.x * wi0 * dp0, gd1 = gv.y * wi1 * dp1, gd2 = gv.z * wi2 * dp2, gd3 = gv.w * wi3 * dp3;
             am0 -= gd0; am1 -= gd1; am2 -= gd2; am3 -= gd3;
-            if (!c0) as0 -= gd0 * t0;
-            if (!c1) as1 -= gd1 * t1;
-            if (!c2) as2 -= gd2 * t2;
-            if (!c3) as3 -= gd3 * t3;
+            if (!c0 && (gd0 != 0.0f || !metal::isinf(t0))) as0 -= gd0 * t0;
+            if (!c1 && (gd1 != 0.0f || !metal::isinf(t1))) as1 -= gd1 * t1;
+            if (!c2 && (gd2 != 0.0f || !metal::isinf(t2))) as2 -= gd2 * t2;
+            if (!c3 && (gd3 != 0.0f || !metal::isinf(t3))) as3 -= gd3 * t3;
         }
 
         if (aligned4) {
@@ -482,21 +496,22 @@ inline float safe_inv_scale(float s) {
             float m = float(mu[e]);
             float raw_s = float(scale[e]);
             bool s_clamped = !metal::isnan(raw_s) && (metal::fabs(raw_s) <= 1e-5f);
-            float inv_s = safe_inv_scale(raw_s);
-            float w_inv_s = w * inv_s;
+            float s_safe = safe_scale(raw_s);
+            float inv_s = 1.0f / s_safe;
+            float w_inv_s = wavelet_w_div_s(w, s_safe, inv_s);
 
             float acc_w = 0.0f, acc_mu = 0.0f, acc_sc = 0.0f;
             for (int b = 0; b < B; ++b) {
                 float xv = float(x[size_t(b) * size_t(D_in) + size_t(d)]);
                 float g = float(dy[size_t(b) * size_t(D_out) + size_t(o0 + r)]);
-                float t = (xv - m) * inv_s;
+                float t = wavelet_arg(xv - m, s_safe, inv_s);
                 float psi, dpsi;
                 eval_wavelet<WTYPE>(t, psi, dpsi);
 
                 acc_w = metal::fma(g, psi, acc_w);
                 float gw_dpsi = g * w_inv_s * dpsi;
                 acc_mu -= gw_dpsi;
-                if (!s_clamped) {
+                if (!s_clamped && (gw_dpsi != 0.0f || !metal::isinf(t))) {
                     acc_sc -= gw_dpsi * t;
                 }
             }
