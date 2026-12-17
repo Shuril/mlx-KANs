@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import math
-from typing import List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from .layers import GRKANLayer, KANLinear, _ensure_mx
+from .layers import (
+    GRKANLayer,
+    KANLinear,
+    _ensure_mx,
+    _set_dtype_preserving_bspline_grids,
+    _unfreeze_preserving_frozen_buffers,
+)
 
 
 class KATFFN(nn.Module):
@@ -105,6 +111,17 @@ class KANAttention(nn.Module):
         attn_out = attn_out.transpose(0, 2, 1, 3).reshape(B, T, D)
         return self.o_proj(attn_out)
 
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)
+
 
 class KATBlock(nn.Module):
     """Full Pre-Norm Kolmogorov-Arnold Transformer (KAT) block."""
@@ -187,3 +204,14 @@ class KATBlock(nn.Module):
             x = x + self.attn(h, h, h, mask=attn_mask)
         x = x + self.ffn(self.norm2(x))
         return x
+
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)

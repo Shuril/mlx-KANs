@@ -89,10 +89,11 @@ class TestCBindingSafety:
         mx.eval(grid2)
         assert np.all(np.isfinite(np.asarray(grid2)))
 
-        # ReLU-KAN AMX with huge/Inf/NaN values must not overflow or crash
+        # ReLU-KAN AMX: NaN propagates (row 0), +/-Inf outside support is finite (row 1)
         w_relu = np.ones((3, 8, 4), dtype=np.float32)
         y_rk = native.amx_relukan_forward(x_nan, w_relu, None, None, G=5, k=3, x_min=-1.0, x_max=1.0, base_act=None)
-        assert np.all(np.isfinite(y_rk))
+        assert np.all(np.isnan(y_rk[0]))
+        assert np.all(np.isfinite(y_rk[1]))
 
     def test_wavelet_huge_inputs_no_nan(self):
         # Extreme x / tiny scale causes t > 1e19 -> must not produce Inf * 0 = NaN
@@ -123,12 +124,14 @@ class TestCBindingSafety:
         assert np.all(np.isnan(y_direct[0]))
         assert np.all(np.isfinite(y_direct[1]))
 
-        # Metal ReLU-KAN with huge/Inf/NaN
+        # Metal ReLU-KAN: NaN propagates (row 0), +/-Inf outside support is finite (row 1)
         w_relu = mx.ones((3, 8, 4), dtype=mx.float32)
         for backend in ("metal", "fused"):
             y_rk = kernels.relu_kan(x, w_relu, None, None, -1.0, 1.0, k=3, base_act=None, backend=backend)
             mx.eval(y_rk)
-            assert np.all(np.isfinite(np.asarray(y_rk)))
+            y_rk_np = np.asarray(y_rk)
+            assert np.all(np.isnan(y_rk_np[0]))
+            assert np.all(np.isfinite(y_rk_np[1]))
 
     def test_amx_thread_exit_and_concurrent_safety(self):
         layer = mlx_kans.BSplineKANLayer(16, 8, grid_size=5, spline_order=3)
@@ -202,10 +205,10 @@ class TestPythonBugsAndValidation:
     def test_regularization_loss_includes_nested_submodules(self):
         gr = mlx_kans.GRKANLayer(8, 4, num_groups=2)
         gr.weight = mx.zeros_like(gr.weight)
-        # Only rational.a/b are non-zero; regularization must see them
+        # rational.a/b are activation shape parameters, not edge weights
         loss = gr.regularization_loss(l1_weight=1.0)
         mx.eval(loss)
-        assert float(loss.item()) > 0.0
+        assert float(loss.item()) == 0.0
 
         mk = mlx_kans.MultKANLayer(4, n_add=2, n_mult=2, variant="fast")
         loss_mk = mk.regularization_loss(l1_weight=1.0)

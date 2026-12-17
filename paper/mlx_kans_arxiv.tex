@@ -108,7 +108,7 @@ Finally, for an additive KAN layer, it is possible, using \texttt{BakedLUTKANLay
 \section{Experiments}
 \label{sec:exp}
 
-Experiments were conducted on the stock Apple M1 (with 8 CPU cores, and an integrated Metal GPU having a SIMD width of 32, and shared memory with the CPU), running macOS 26.3.1, Python 3.12.6 and PyTorch 2.15.0. Timings are means of 40 runs (after 10 warmup runs) of the code, with appropriate use of \texttt{mx.eval} or \texttt{torch.mps.synchronize}. Timings from \texttt{paper/results.json} correspond to \texttt{mlx-KANs} 0.1.1, but the code paths measured there are still the same in \texttt{mlx-KANs} 0.1.3. We also have 562 tests (passing in 20 seconds with \texttt{mlx-KANs} 0.1.3) using \texttt{pytest} and \texttt{Hypothesis} to check forward results, backward results via finite difference, contents of C-allocated buffers, etc. The experiments can be rerun with \texttt{paper/run\_experiments.py}.
+Experiments were conducted on the stock Apple M1 (with 8 CPU cores, and an integrated Metal GPU having a SIMD width of 32, and shared memory with the CPU), running macOS 26.3.1, Python 3.12.6 and PyTorch 2.15.0. Timings are means of 40 runs (after 10 warmup runs) of the code, with appropriate use of \texttt{mx.eval} or \texttt{torch.mps.synchronize}. Timings from \texttt{paper/results.json} correspond to \texttt{mlx-KANs} 0.1.1, but the code paths measured there are still the same in \texttt{mlx-KANs} 0.1.4. We also have 584 tests (passing in 20 seconds with \texttt{mlx-KANs} 0.1.4) using \texttt{pytest} and \texttt{Hypothesis} to check forward results, backward results via finite difference, contents of C-allocated buffers, etc. The experiments can be rerun with \texttt{paper/run\_experiments.py}.
 
 \subsection{Cross-Framework Comparison and WavKAN Fusion}
 
@@ -195,7 +195,7 @@ Among the many possibilities for future work, one might consider e.g.\ using \te
 \section{Conclusion}
 \label{sec:conclusion}
 
-We have provided 14 KANs with fused Metal kernels (and VJPs) --- 39 in all --- for Apple Silicon, a CPU implementation using ARM64 NEON and Apple's AMX, and a way of evaluating lookup tables in $O(1)$ time. On the base Apple M1, our Metal kernels make B-spline KANs no longer bottlenecked by PyTorch MPS, and reduce the memory used by \texttt{WavKAN} by nearly two orders of magnitude. The source code, 562-test suite, and experiment scripts are released under the MIT license.
+We have provided 14 KANs with fused Metal kernels (and VJPs) --- 39 in all --- for Apple Silicon, a CPU implementation using ARM64 NEON and Apple's AMX, and a way of evaluating lookup tables in $O(1)$ time. On the base Apple M1, our Metal kernels make B-spline KANs no longer bottlenecked by PyTorch MPS, and reduce the memory used by \texttt{WavKAN} by nearly two orders of magnitude. The source code, 584-test suite, and experiment scripts are released under the MIT license.
 
 \bibliographystyle{plain}
 \bibliography{references}

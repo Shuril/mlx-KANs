@@ -143,7 +143,7 @@ def run_suite(B: int, Din: int, Dout: int):
     )
 
     # 2. FastKAN (Gaussian RBF, G=8)
-    fk = FastKANLayer(Din, Dout, num_grids=8)
+    fk = FastKANLayer(Din, Dout, num_grids=8, use_layernorm=False)
     mx.eval(fk.parameters())
     g_fk_n = mx.value_and_grad(lambda x_, w, wb, b: naive_rbf_fwd(x_, fk.centers, fk.inv_scale, w, wb, b).sum(), argnums=(0, 1, 2, 3))
     g_fk_m = mx.value_and_grad(lambda x_, w, wb, b: mlx_kans.kernels.rbf_kan(x_, fk.centers, fk.inv_scale, w, wb, b).sum(), argnums=(0, 1, 2, 3))

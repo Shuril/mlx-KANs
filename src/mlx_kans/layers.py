@@ -34,7 +34,52 @@ from .kernels.functional import (
 
 
 def _ensure_mx(x: mx.array | np.ndarray) -> mx.array:
-    return mx.array(x) if isinstance(x, np.ndarray) else x
+    if isinstance(x, np.ndarray):
+        if any(s < 0 for s in x.strides):
+            x = np.ascontiguousarray(x)
+        return mx.array(x)
+    return x
+
+
+def _infer_layer_dtype(module: nn.Module) -> mx.Dtype:
+    flat_params: Any = tree_flatten(module.parameters())
+    for _, param in flat_params:
+        if isinstance(param, mx.array) and mx.issubdtype(param.dtype, mx.floating):
+            return param.dtype
+    return mx.float32
+
+
+def _set_dtype_preserving_bspline_grids(
+    module: nn.Module,
+    dtype: mx.Dtype,
+    predicate: Optional[Callable[[Any], bool]] = None,
+) -> None:
+    saved_grids: List[Tuple[Any, mx.array]] = []
+    for _, sub in module.named_modules():
+        if isinstance(sub, BSplineKANLayer):
+            saved_grids.append((sub, sub.grid))
+    nn.Module.set_dtype(module, dtype, predicate=predicate)
+    for sub, orig_grid in saved_grids:
+        sub.grid = orig_grid
+        sub.freeze(keys=["grid"], recurse=False)
+
+
+def _unfreeze_preserving_frozen_buffers(
+    module: nn.Module,
+    keys: Optional[str | List[str]] = None,
+    strict: bool = False,
+    recurse: bool = True,
+) -> nn.Module:
+    nn.Module.unfreeze(module, keys=keys, strict=strict, recurse=recurse)
+    mods = module.named_modules() if recurse else [("", module)]
+    for _, sub in mods:
+        if isinstance(sub, BSplineKANLayer):
+            sub.freeze(keys=["grid"], recurse=False)
+        elif isinstance(sub, FastKANLayer) and not sub.learn_grid:
+            sub.freeze(keys=["centers", "inv_scale"], recurse=False)
+        elif isinstance(sub, BakedLUTKANLayer):
+            sub.freeze(recurse=True)
+    return module
 
 
 def _opt_f32_nps(*arrs: Optional[mx.array]) -> List[Any]:
@@ -198,13 +243,26 @@ class KANLayerBase(nn.Module):
             return out_b_out_in
         return out_b_out_in.reshape(*orig[:-1], self.out_features, self.in_features)
 
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[str | List[str]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)
+
     def forward_amx(self, x: np.ndarray | mx.array) -> np.ndarray:
         """Run inference on CPU using Apple Accelerate (AMX) and ARM64 NEON."""
         raise NotImplementedError(f"{type(self).__name__} does not implement forward_amx().")
 
     def regularization_loss(self, l1_weight: float = 1.0, entropy_weight: float = 0.0) -> mx.array:
         """Compute L1 + entropy sparsity regularization over trainable edge weights."""
-        _non_edge_suffixes = ("bias", "norm.weight", "scale", "mu", "centers", "inv_scale")
+        _non_edge_suffixes = (
+            "bias", "norm.weight", "scale", "mu", "centers", "inv_scale", "rational.a", "rational.b"
+        )
         total = mx.array(0.0, dtype=mx.float32)
         flat_params: Any = tree_flatten(self.trainable_parameters())
         for name, param in flat_params:
@@ -249,8 +307,8 @@ class KANLayerBase(nn.Module):
         bias = getattr(self, "bias", None)
         origin_offset = (y0 - bias) / float(self.in_features) if bias is not None else (y0 / float(self.in_features))
         for d in range(self.in_features):
-            mask = (mx.arange(self.in_features) == d).astype(t.dtype)[None, :]
-            x_probe = t[:, None] * mask
+            mask = (mx.arange(self.in_features) == d)[None, :]
+            x_probe = mx.where(mask, t[:, None], mx.zeros((t.shape[0], self.in_features), dtype=t.dtype))
             yd = self(x_probe) - y0[None, :] + origin_offset[None, :]
             edges.append(yd)
         return mx.stack(edges, axis=0)
@@ -261,7 +319,7 @@ class KANLayerBase(nn.Module):
         x_range: Tuple[float, float] = (-3.0, 3.0),
         interp: str = "linear",
         dtype: Optional[mx.Dtype] = None,
-        backend: str = "metal",
+        backend: Optional[str] = None,
     ) -> "BakedLUTKANLayer":
         """Sample edge functions into a uniform lookup table for inference."""
         if lut_size < 2:
@@ -269,16 +327,15 @@ class KANLayerBase(nn.Module):
         x_min, x_max = float(x_range[0]), float(x_range[1])
         if not (math.isfinite(x_min) and math.isfinite(x_max) and x_max > x_min):
             raise ValueError(f"x_range must be finite with x_max > x_min, got {x_range}.")
+        if backend is None:
+            backend = "amx" if getattr(self, "backend", None) == "amx" else "metal"
+        target_dtype = dtype if dtype is not None else _infer_layer_dtype(self)
         t = mx.linspace(x_min, x_max, lut_size, dtype=mx.float32)
-        lut = self.eval_edge_grid(t)  # [D_in, L, D_out]
+        lut = self.eval_edge_grid(t).astype(target_dtype)  # [D_in, L, D_out]
         bias = getattr(self, "bias", None)
-        norm = _clone_norm(getattr(self, "norm", None), dtype=dtype)
-        if dtype is not None:
-            lut = lut.astype(dtype)
-            if bias is not None:
-                bias = bias.astype(dtype)
-        elif bias is not None:
-            bias = mx.array(bias)
+        norm = _clone_norm(getattr(self, "norm", None), dtype=target_dtype)
+        if bias is not None:
+            bias = mx.array(bias).astype(target_dtype)
         return BakedLUTKANLayer(
             lut=lut,
             bias=bias,
@@ -335,9 +392,10 @@ class KANLayerBase(nn.Module):
         bias = getattr(self, "bias", None)
         origin_offset = (y0 - bias) / float(self.in_features) if bias is not None else (y0 / float(self.in_features))
         cols = []
+        zeros = mx.zeros_like(x2)
         for d in range(self.in_features):
-            mask = (mx.arange(self.in_features) == d).astype(x2.dtype)[None, :]
-            cols.append(self(x2 * mask) - y0[None, :] + origin_offset[None, :])
+            mask = (mx.arange(self.in_features) == d)[None, :]
+            cols.append(self(mx.where(mask, x2, zeros)) - y0[None, :] + origin_offset[None, :])
         return self._restore_edges_output(mx.stack(cols, axis=2), orig)
 
 
@@ -428,6 +486,12 @@ class BSplineKANLayer(KANLayerBase):
             base_act=self.base_activation,
         )
 
+    def _eval_basis(self, x2: mx.array) -> mx.array:
+        if self.backend == "amx" or not mx.metal.is_available():
+            basis_np = native.bspline_basis_cpu(x2, self.grid, G=self.grid_size, k=self.spline_order)
+            return mx.array(basis_np, dtype=x2.dtype)
+        return bspline_basis(x2, self.grid, k=self.spline_order)
+
     def eval_edge_grid(self, t: mx.array | np.ndarray) -> mx.array:
         t = self._prepare_edge_grid_input(t)
         L = t.shape[0]
@@ -435,7 +499,7 @@ class BSplineKANLayer(KANLayerBase):
             out_dt = _promoted_dtype(t, self.w_spl, self.w_base)
             return mx.zeros((self.in_features, 0, self.out_features), dtype=out_dt)
         x_in = mx.broadcast_to(t[:, None], (L, self.in_features))
-        basis = bspline_basis(x_in, self.grid, k=self.spline_order)
+        basis = self._eval_basis(x_in)
         out = mx.matmul(mx.transpose(basis, (1, 0, 2)), self.w_spl)
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_t = _apply_base_act_mlx(t, ACT_MAP[self.base_activation])
@@ -444,7 +508,7 @@ class BSplineKANLayer(KANLayerBase):
 
     def eval_edges_batch(self, x: mx.array) -> mx.array:
         x2, orig = self._prepare_edges_input(x)
-        basis = bspline_basis(x2, self.grid, k=self.spline_order)
+        basis = self._eval_basis(x2)
         spl = mx.matmul(mx.transpose(basis, (1, 0, 2)), self.w_spl)
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_x = _apply_base_act_mlx(x2, ACT_MAP[self.base_activation])
@@ -469,7 +533,7 @@ class BSplineKANLayer(KANLayerBase):
             raise ValueError(
                 f"grid_eps ({grid_eps}), margin ({margin}), and ridge_lambda ({ridge_lambda}) must be finite with ridge_lambda >= 0."
             )
-        old_basis = bspline_basis(x2, self.grid, k=self.spline_order)
+        old_basis = self._eval_basis(x2)
         y_spl = mx.transpose(mx.matmul(mx.transpose(old_basis, (1, 0, 2)), self.w_spl.astype(mx.float32)), (1, 0, 2))
         mx.eval(x2, y_spl)
 
@@ -517,7 +581,7 @@ class BSplineKANLayer(KANLayerBase):
             if x2.shape[0] == 0:
                 raise ValueError("extend_grid requires at least 1 sample when x is provided (got empty batch).")
 
-        old_basis = bspline_basis(x2, self.grid, k=self.spline_order)
+        old_basis = self._eval_basis(x2)
         y_spl = mx.transpose(mx.matmul(mx.transpose(old_basis, (1, 0, 2)), self.w_spl.astype(mx.float32)), (1, 0, 2))
         mx.eval(x2, y_spl)
 
@@ -628,8 +692,8 @@ class FastKANLayer(KANLayerBase):
     def forward_amx(self, x: np.ndarray | mx.array) -> np.ndarray:
         """Run FastKAN / FasterKAN on Apple Silicon AMX + vForce."""
         if self.norm is not None:
-            x_mx = x if isinstance(x, mx.array) else mx.array(x, dtype=mx.float32)
-            if not mx.issubdtype(x_mx.dtype, mx.floating):
+            x_mx = _ensure_mx(x)
+            if x_mx.dtype != mx.float32:
                 x_mx = x_mx.astype(mx.float32)
             x = self.norm(x_mx)
             try:
@@ -660,7 +724,11 @@ class FastKANLayer(KANLayerBase):
         else:
             u = (t[:, None] - self.centers[None, :]) * self.inv_scale[None, :]  # [L, G]
             u = mx.broadcast_to(u[None, :, :], (self.in_features, L, self.num_grids))
-        phi = mx.exp(-mx.minimum(u * u, 88.0)) if self._mode == "gaussian" else (1.0 - mx.tanh(mx.clip(u, -20.0, 20.0)) ** 2)
+        if self._mode == "gaussian":
+            phi = mx.where(mx.isnan(u), u, mx.exp(-mx.minimum(u * u, 88.0)))
+        else:
+            uc = mx.where(mx.isnan(u), u, mx.clip(u, -20.0, 20.0))
+            phi = 1.0 - mx.tanh(uc) ** 2
         out = mx.matmul(phi, self.w_rbf)  # [D_in, L, D_out]
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_t = _apply_base_act_mlx(t, ACT_MAP[self.base_activation])
@@ -681,7 +749,11 @@ class FastKANLayer(KANLayerBase):
             u = (x_in[:, :, None] - self.centers[None, :, :]) * self.inv_scale[None, :, :]
         else:
             u = (x_in[:, :, None] - self.centers[None, None, :]) * self.inv_scale[None, None, :]
-        phi = mx.exp(-mx.minimum(u * u, 88.0)) if self._mode == "gaussian" else (1.0 - mx.tanh(mx.clip(u, -20.0, 20.0)) ** 2)
+        if self._mode == "gaussian":
+            phi = mx.where(mx.isnan(u), u, mx.exp(-mx.minimum(u * u, 88.0)))
+        else:
+            uc = mx.where(mx.isnan(u), u, mx.clip(u, -20.0, 20.0))
+            phi = 1.0 - mx.tanh(uc) ** 2
         out = mx.matmul(mx.transpose(phi, (1, 0, 2)), self.w_rbf)  # [D_in, B, D_out]
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_x = _apply_base_act_mlx(x_in, ACT_MAP[self.base_activation])
@@ -778,7 +850,7 @@ class ReLUKANLayer(KANLayerBase):
         t1 = nn.relu((idx[None, :] + 1.0) - pos_safe[:, None]) * inv_kp1
         t2 = nn.relu(pos_safe[:, None] - (idx[None, :] - self.k)) * inv_kp1
         q = 4.0 * t1 * t2
-        R = mx.where(in_support[:, None], q * q, 0.0).astype(out_dt)  # [L, K]
+        R = mx.where(mx.isnan(pos[:, None]), pos[:, None], mx.where(in_support[:, None], q * q, 0.0)).astype(out_dt)  # [L, K]
         R_exp = mx.broadcast_to(R[None, :, :], (self.in_features, L, K))
         out = mx.matmul(R_exp, self.w_relu)
         if self.w_base is not None and self.base_activation not in (None, "none"):
@@ -804,7 +876,7 @@ class ReLUKANLayer(KANLayerBase):
         t1 = nn.relu((idx[None, None, :] + 1.0) - pos_safe[:, :, None]) * inv_kp1
         t2 = nn.relu(pos_safe[:, :, None] - (idx[None, None, :] - self.k)) * inv_kp1
         q = 4.0 * t1 * t2
-        R = mx.where(in_support[:, :, None], q * q, 0.0).astype(out_dt)  # [B, D_in, K]
+        R = mx.where(mx.isnan(pos[:, :, None]), pos[:, :, None], mx.where(in_support[:, :, None], q * q, 0.0)).astype(out_dt)  # [B, D_in, K]
         out = mx.matmul(mx.transpose(R, (1, 0, 2)), self.w_relu)  # [D_in, B, D_out]
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_x = _apply_base_act_mlx(x2, ACT_MAP[self.base_activation])
@@ -884,6 +956,122 @@ class _PolyKANBase(KANLayerBase):
             base_act=self.base_activation,
         )
 
+    def _eval_basis_cpu(self, x_in: mx.array) -> mx.array:
+        """Pure-MLX polynomial basis evaluation for all 8 families (AMX/CPU fallback)."""
+        x32 = x_in.astype(mx.float32)
+        deg = self.degree
+        poly_id = POLY_TYPE_MAP[self.poly_type]
+        alpha = 0.0 if self.poly_type == "legendre" else float(self.alpha)
+        beta = 0.0 if self.poly_type == "legendre" else float(self.beta)
+        ones = mx.ones_like(x32)
+        nan_mask = mx.isnan(x32)
+
+        def _safe_tanh(v: mx.array) -> mx.array:
+            vc = mx.where(nan_mask, v, mx.clip(v, -20.0, 20.0))
+            return mx.tanh(vc)
+
+        if poly_id in (0, 1):
+            u = _safe_tanh(x32)
+            two_u = 2.0 * u
+            p0 = ones
+            terms = [p0]
+            if deg >= 1:
+                p1 = two_u if poly_id == 1 else u
+                terms.append(p1)
+                for _ in range(2, deg + 1):
+                    pn = two_u * p1 - p0
+                    terms.append(pn)
+                    p0, p1 = p1, pn
+        elif poly_id == 2:
+            u = _safe_tanh(x32)
+            p0 = ones
+            terms = [p0]
+            if deg >= 1:
+                da, db = float(alpha), float(beta)
+                dab = da + db
+                p1 = 0.5 * ((da - db) + (dab + 2.0) * u)
+                terms.append(p1)
+                for n in range(2, deg + 1):
+                    fn = float(n)
+                    s2 = 2.0 * fn + dab - 2.0
+                    s1 = s2 + 1.0
+                    s = s2 + 2.0
+                    denom = 2.0 * fn * (fn + dab) * s2
+                    a1 = (s1 * (da - db) * dab) / denom if (da != db) else 0.0
+                    a2 = (s1 * s * s2) / denom
+                    a3 = (2.0 * (fn + da - 1.0) * (fn + db - 1.0) * s) / denom
+                    pn = (a2 * u + a1) * p1 - a3 * p0
+                    terms.append(pn)
+                    p0, p1 = p1, pn
+        elif poly_id in (3, 4):
+            mul_f = 2.0 if poly_id == 4 else 1.0
+            p0 = ones
+            terms = [p0]
+            if deg >= 1:
+                if self.normalize:
+                    sq_m = math.sqrt(mul_f)
+                    p1 = sq_m * x32
+                    terms.append(p1)
+                    for n in range(2, deg + 1):
+                        fn = float(n)
+                        c1 = math.sqrt(mul_f / fn)
+                        c2 = math.sqrt((fn - 1.0) / fn)
+                        pn = c1 * x32 * p1 - c2 * p0
+                        terms.append(pn)
+                        p0, p1 = p1, pn
+                else:
+                    p1 = (2.0 * x32) if poly_id == 4 else x32
+                    terms.append(p1)
+                    for n in range(2, deg + 1):
+                        fn_1 = float(n - 1)
+                        pn = (2.0 * x32 * p1 - 2.0 * fn_1 * p0) if poly_id == 4 else (x32 * p1 - fn_1 * p0)
+                        terms.append(pn)
+                        p0, p1 = p1, pn
+        elif poly_id == 5:
+            z_clip = mx.where(nan_mask, x32, mx.clip(x32, -40.0, 20.0))
+            z = mx.where(x32 > 20.0, x32, mx.log(1.0 + mx.exp(z_clip)))
+            damp = mx.where(z > 174.0, mx.zeros_like(z), mx.exp(-0.5 * mx.where(z > 174.0, mx.zeros_like(z), z))) if self.normalize else ones
+            p0 = damp
+            terms = [p0]
+            if deg >= 1:
+                p1 = (1.0 + alpha - z) * damp
+                terms.append(p1)
+                for n in range(2, deg + 1):
+                    fn = float(n)
+                    pn = ((2.0 * fn - 1.0 + alpha - z) * p1 - (fn - 1.0 + alpha) * p0) / fn
+                    terms.append(pn)
+                    p0, p1 = p1, pn
+            if self.normalize:
+                terms = [mx.where(z > 174.0, mx.zeros_like(t_), t_) for t_ in terms]
+        elif poly_id == 7:
+            u = _safe_tanh(x32)
+            p0 = ones
+            terms = [p0]
+            if deg >= 1:
+                two_lam = 2.0 * alpha
+                p1 = two_lam * u
+                terms.append(p1)
+                for n in range(2, deg + 1):
+                    fn = float(n)
+                    c1 = (2.0 * (fn + alpha - 1.0)) / fn
+                    c2 = (fn + two_lam - 2.0) / fn
+                    pn = c1 * u * p1 - c2 * p0
+                    terms.append(pn)
+                    p0, p1 = p1, pn
+        else:  # 6 = bernstein
+            xc = mx.where(nan_mask, x32, mx.clip(x32, -40.0, 40.0))
+            u = mx.sigmoid(xc)
+            om = 1.0 - u
+            terms = [ones]
+            for _ in range(1, deg + 1):
+                prev = terms
+                nxt = [prev[0] * om]
+                for i in range(1, len(prev)):
+                    nxt.append(prev[i - 1] * u + prev[i] * om)
+                nxt.append(prev[-1] * u)
+                terms = nxt
+        return mx.stack(terms, axis=-1).astype(x_in.dtype)
+
     def eval_edge_grid(self, t: mx.array | np.ndarray) -> mx.array:
         from .kernels._loader import choose_tg_2d, get_metal_kernel
 
@@ -893,19 +1081,22 @@ class _PolyKANBase(KANLayerBase):
         if L == 0:
             out_dt = _promoted_dtype(t, self.w_poly, self.w_base)
             return mx.zeros((self.in_features, 0, self.out_features), dtype=out_dt)
-        poly_id = POLY_TYPE_MAP[self.poly_type]
-        alpha = 0.0 if self.poly_type == "legendre" else self.alpha
-        beta = 0.0 if self.poly_type == "legendre" else self.beta
-        params = mx.array([alpha, beta, float(K)], dtype=mx.float32)
-        kern = get_metal_kernel("polynomial.metal", "poly_basis_fwd", ("x", "params"), ("basis",))
-        basis = kern(
-            inputs=[t[:, None], params],
-            template=[("T", t.dtype), ("POLY_TYPE", poly_id), ("NORMALIZE", int(self.normalize))],
-            grid=(1, L, 1),
-            threadgroup=choose_tg_2d(1, L),
-            output_shapes=[(L, 1, K)],
-            output_dtypes=[t.dtype],
-        )[0][:, 0, :]  # [L, K]
+        if self.backend == "amx" or not mx.metal.is_available():
+            basis = self._eval_basis_cpu(t)  # [L, K]
+        else:
+            poly_id = POLY_TYPE_MAP[self.poly_type]
+            alpha = 0.0 if self.poly_type == "legendre" else self.alpha
+            beta = 0.0 if self.poly_type == "legendre" else self.beta
+            params = mx.array([alpha, beta, float(K)], dtype=mx.float32)
+            kern = get_metal_kernel("polynomial.metal", "poly_basis_fwd", ("x", "params"), ("basis",))
+            basis = kern(
+                inputs=[t[:, None], params],
+                template=[("T", t.dtype), ("POLY_TYPE", poly_id), ("NORMALIZE", int(self.normalize))],
+                grid=(1, L, 1),
+                threadgroup=choose_tg_2d(1, L),
+                output_shapes=[(L, 1, K)],
+                output_dtypes=[t.dtype],
+            )[0][:, 0, :]  # [L, K]
         b_exp = mx.broadcast_to(basis[None, :, :], (self.in_features, L, K))
         out = mx.matmul(b_exp, self.w_poly)
         if self.w_base is not None and self.base_activation not in (None, "none"):
@@ -921,12 +1112,15 @@ class _PolyKANBase(KANLayerBase):
         if B == 0:
             out_dt = _promoted_dtype(x2, self.w_poly, self.w_base)
             return self._restore_edges_output(mx.zeros((0, self.out_features, self.in_features), dtype=out_dt), orig)
-        K = self.degree + 1
-        poly_id = POLY_TYPE_MAP[self.poly_type]
-        alpha = 0.0 if self.poly_type == "legendre" else self.alpha
-        beta = 0.0 if self.poly_type == "legendre" else self.beta
-        params = _cached_poly_params(alpha, beta, K)
-        basis = _make_poly_basis_op(poly_id, int(self.normalize), K)(x2, params)  # [B, D_in, K]
+        if self.backend == "amx" or not mx.metal.is_available():
+            basis = self._eval_basis_cpu(x2)  # [B, D_in, K]
+        else:
+            K = self.degree + 1
+            poly_id = POLY_TYPE_MAP[self.poly_type]
+            alpha = 0.0 if self.poly_type == "legendre" else self.alpha
+            beta = 0.0 if self.poly_type == "legendre" else self.beta
+            params = _cached_poly_params(alpha, beta, K)
+            basis = _make_poly_basis_op(poly_id, int(self.normalize), K)(x2, params)  # [B, D_in, K]
         out = mx.matmul(mx.transpose(basis, (1, 0, 2)), self.w_poly)  # [D_in, B, D_out]
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_x = _apply_base_act_mlx(x2, ACT_MAP[self.base_activation])
@@ -1000,7 +1194,11 @@ class LegendreKANLayer(_PolyKANBase):
 
 
 class GegenbauerKANLayer(_PolyKANBase):
-    """Gegenbauer (Ultraspherical) Polynomial KAN C_n^(lambda)(tanh(x))."""
+    """Gegenbauer (Ultraspherical) Polynomial KAN C_n^(lambda)(tanh(x)).
+
+    Requires float32 ``lam > -0.5`` and ``lam != 0.0`` (for the limiting case
+    ``lambda -> 0``, use :class:`ChebyKANLayer`).
+    """
 
     def __init__(
         self,
@@ -1147,15 +1345,29 @@ class FourierKANLayer(KANLayerBase):
             base_act=self.base_activation,
         )
 
+    def _eval_fourier_basis(self, x_in: mx.array) -> mx.array:
+        """Compute [cos(x)..cos(G*x), sin(x)..sin(G*x)] via recurrence matching Metal/AMX."""
+        x32 = x_in.astype(mx.float32)
+        c1 = mx.cos(x32)
+        s1 = mx.sin(x32)
+        cos_terms = [c1]
+        sin_terms = [s1]
+        cn, sn = c1, s1
+        for _ in range(1, self.grid_size):
+            cn_next = cn * c1 - sn * s1
+            sn_next = sn * c1 + cn * s1
+            cn, sn = cn_next, sn_next
+            cos_terms.append(cn)
+            sin_terms.append(sn)
+        return mx.stack(cos_terms + sin_terms, axis=-1).astype(x_in.dtype)
+
     def eval_edge_grid(self, t: mx.array | np.ndarray) -> mx.array:
         t = self._prepare_edge_grid_input(t)
         L = t.shape[0]
         if L == 0:
             out_dt = _promoted_dtype(t, self.w_fourier, self.w_base)
             return mx.zeros((self.in_features, 0, self.out_features), dtype=out_dt)
-        k = mx.arange(1, self.grid_size + 1, dtype=t.dtype)
-        angles = t[:, None] * k[None, :]  # [L, G]
-        basis = mx.concatenate([mx.cos(angles), mx.sin(angles)], axis=-1)  # [L, 2G]
+        basis = self._eval_fourier_basis(t)  # [L, 2G]
         b_exp = mx.broadcast_to(basis[None, :, :], (self.in_features, L, 2 * self.grid_size))
         out = mx.matmul(b_exp, self.w_fourier)
         if self.w_base is not None and self.base_activation not in (None, "none"):
@@ -1165,9 +1377,7 @@ class FourierKANLayer(KANLayerBase):
 
     def eval_edges_batch(self, x: mx.array) -> mx.array:
         x2, orig = self._prepare_edges_input(x)
-        k = mx.arange(1, self.grid_size + 1, dtype=x2.dtype)
-        angles = x2[:, :, None] * k[None, None, :]  # [B, D_in, G]
-        basis = mx.concatenate([mx.cos(angles), mx.sin(angles)], axis=-1)  # [B, D_in, 2G]
+        basis = self._eval_fourier_basis(x2)  # [B, D_in, 2G]
         out = mx.matmul(mx.transpose(basis, (1, 0, 2)), self.w_fourier)  # [D_in, B, D_out]
         if self.w_base is not None and self.base_activation not in (None, "none"):
             act_x = _apply_base_act_mlx(x2, ACT_MAP[self.base_activation])
@@ -1242,8 +1452,7 @@ class WavKANLayer(KANLayerBase):
         # t: [L] -> [D_in, L, D_out]
         s32 = self.scale.astype(mx.float32)
         s_safe = mx.where(mx.isnan(s32), s32, mx.where(mx.abs(s32) > 1e-5, s32, mx.where(s32 >= 0, 1e-5, -1e-5)))
-        inv_s = 1.0 / s_safe
-        z = (t.astype(mx.float32)[None, :, None] - self.mu.astype(mx.float32)[:, None, :]) * inv_s[:, None, :]
+        z = (t.astype(mx.float32)[None, :, None] - self.mu.astype(mx.float32)[:, None, :]) / s_safe[:, None, :]
         z_clamped = mx.clip(z, -13.5, 13.5)
         small = mx.abs(z) <= 13.5
         if self.wavelet in ("mexican_hat", "ricker"):
@@ -1266,8 +1475,7 @@ class WavKANLayer(KANLayerBase):
         x2, orig = self._prepare_edges_input(x)
         s32 = self.scale.astype(mx.float32)
         s_safe = mx.where(mx.isnan(s32), s32, mx.where(mx.abs(s32) > 1e-5, s32, mx.where(s32 >= 0, 1e-5, -1e-5)))
-        inv_s = 1.0 / s_safe
-        z = (x2.astype(mx.float32)[:, :, None] - self.mu.astype(mx.float32)[None, :, :]) * inv_s[None, :, :]  # [B, D_in, D_out]
+        z = (x2.astype(mx.float32)[:, :, None] - self.mu.astype(mx.float32)[None, :, :]) / s_safe[None, :, :]  # [B, D_in, D_out]
         z_clamped = mx.clip(z, -13.5, 13.5)
         small = mx.abs(z) <= 13.5
         if self.wavelet in ("mexican_hat", "ricker"):
@@ -1410,6 +1618,31 @@ class GRKANLayer(KANLayerBase):
         a, b, weight, bias = _opt_f32_nps(self.rational.a, self.rational.b, self.weight, self.bias)
         return native.amx_rational_forward(x, a, b, weight, bias)
 
+    def _eval_rational(self, x2: mx.array) -> mx.array:
+        """Pure-MLX Group Rational evaluation matching Metal/AMX group indexing."""
+        if self.backend != "amx" and mx.metal.is_available():
+            return self.rational(x2)
+        D = x2.shape[-1]
+        G = self.rational.a.shape[0]
+        if G < 1 or G > D:
+            raise ValueError(f"num_groups ({G}) must satisfy 1 <= num_groups <= input dim ({D}).")
+        group_size = max(1, D // G)
+        g_idx = mx.array([min(d // group_size, G - 1) for d in range(D)], dtype=mx.int32)
+        a_d = self.rational.a[g_idx].astype(mx.float32)  # [D, M+1]
+        b_d = self.rational.b[g_idx].astype(mx.float32)  # [D, N]
+        xv = x2.astype(mx.float32)
+        M = a_d.shape[1] - 1
+        N = b_d.shape[1]
+        P = mx.broadcast_to(a_d[:, M][None, :], xv.shape)
+        for i in range(M - 1, -1, -1):
+            P = P * xv + a_d[:, i][None, :]
+        S = mx.broadcast_to(b_d[:, N - 1][None, :], xv.shape)
+        for j in range(N - 2, -1, -1):
+            S = S * xv + b_d[:, j][None, :]
+        S = S * xv
+        out_dt = _promoted_dtype(x2, self.rational.a, self.rational.b)
+        return (P / (1.0 + mx.abs(S))).astype(out_dt)
+
     def eval_edge_grid(self, t: mx.array | np.ndarray) -> mx.array:
         t = self._prepare_edge_grid_input(t)
         L = t.shape[0]
@@ -1417,12 +1650,12 @@ class GRKANLayer(KANLayerBase):
             out_dt = _promoted_dtype(t, self.rational.a, self.rational.b, self.weight)
             return mx.zeros((self.in_features, 0, self.out_features), dtype=out_dt)
         x_in = mx.broadcast_to(t[:, None], (L, self.in_features))
-        h = self.rational(x_in)
+        h = self._eval_rational(x_in)
         return h.T[:, :, None] * self.weight[:, None, :]
 
     def eval_edges_batch(self, x: mx.array) -> mx.array:
         x2, orig = self._prepare_edges_input(x)
-        h = self.rational(x2)  # [B, D_in]
+        h = self._eval_rational(x2)  # [B, D_in]
         return self._restore_edges_output(h[:, None, :] * self.weight.T[None, :, :], orig)
 
 
@@ -1551,11 +1784,21 @@ class BakedLUTKANLayer(nn.Module):
         self.norm = norm
         self.freeze(recurse=True)
 
+    def unfreeze(
+        self,
+        keys: Optional[str | List[str]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        """Keep BakedLUTKANLayer frozen (compiled inference-only lookup tables)."""
+        self.freeze(recurse=True)
+        return self
+
     def forward_amx(self, x: np.ndarray | mx.array) -> np.ndarray:
         """Run Baked-LUT inference via ARM64 NEON 4-wide lookup."""
         if self.norm is not None:
-            x_mx = x if isinstance(x, mx.array) else mx.array(x, dtype=mx.float32)
-            if not mx.issubdtype(x_mx.dtype, mx.floating):
+            x_mx = _ensure_mx(x)
+            if x_mx.dtype != mx.float32:
                 x_mx = x_mx.astype(mx.float32)
             x = self.norm(x_mx)
             try:
@@ -1599,6 +1842,22 @@ class BakedLUTKANLayer(nn.Module):
         )
 
 
+def _make_cheby2(in_f: int, out_f: int, **kw: Any) -> ChebyKANLayer:
+    if "kind" in kw:
+        kind = kw.pop("kind")
+        if kind != 2:
+            raise ValueError(f"variant='cheby2' requires kind=2, got kind={kind!r}.")
+    return ChebyKANLayer(in_f, out_f, kind=2, **kw)
+
+
+def _make_hermite_phys(in_f: int, out_f: int, **kw: Any) -> HermiteKANLayer:
+    if "physicists" in kw:
+        physicists = kw.pop("physicists")
+        if physicists is not True:
+            raise ValueError(f"variant='hermite_phys' requires physicists=True, got physicists={physicists!r}.")
+    return HermiteKANLayer(in_f, out_f, physicists=True, **kw)
+
+
 KAN_VARIANTS: Dict[str, Callable[..., KANLayerBase]] = {
     "bspline": BSplineKANLayer,
     "spline": BSplineKANLayer,
@@ -1611,13 +1870,13 @@ KAN_VARIANTS: Dict[str, Callable[..., KANLayerBase]] = {
     "cheby": ChebyKANLayer,
     "cheby1": ChebyKANLayer,
     "chebyshev": ChebyKANLayer,
-    "cheby2": lambda in_f, out_f, **kw: ChebyKANLayer(in_f, out_f, kind=2, **kw),
+    "cheby2": _make_cheby2,
     "jacobi": JacobiKANLayer,
     "legendre": LegendreKANLayer,
     "gegenbauer": GegenbauerKANLayer,
     "hermite": HermiteKANLayer,
     "hermite_prob": HermiteKANLayer,
-    "hermite_phys": lambda in_f, out_f, **kw: HermiteKANLayer(in_f, out_f, physicists=True, **kw),
+    "hermite_phys": _make_hermite_phys,
     "laguerre": LaguerreKANLayer,
     "bernstein": BernsteinKANLayer,
     "bezier": BernsteinKANLayer,

@@ -35,8 +35,14 @@ static int cmp_float_asc(const void* a, const void* b) {
 static inline int32_t find_knot_span(const float* t, int32_t G, int32_t k, float x) {
     int32_t lo = k;
     int32_t hi = G + k - 1;
-    if (x <= t[lo]) return lo;
-    if (x >= t[hi + 1]) return hi;
+    if (x <= t[lo]) {
+        while (lo < hi && t[lo] == t[lo + 1]) lo++;
+        return lo;
+    }
+    if (x >= t[hi + 1]) {
+        while (hi > lo && t[hi] == t[hi + 1]) hi--;
+        return hi;
+    }
     while (lo < hi) {
         int32_t mid = lo + ((hi - lo + 1) >> 1);
         if (x < t[mid]) {
@@ -74,6 +80,30 @@ static inline void bspline_nonzero_basis(
     }
 }
 
+mlx_kans_status_t mlx_kans_validate_bspline_grid(
+    const float* grid,
+    int32_t D_in,
+    int32_t G,
+    int32_t k
+) {
+    if (!grid || D_in <= 0 || G <= 0 || k < 1 || k > 15 || G > INT32_MAX - 2 * k - 1) {
+        return MLX_KANS_ERR_INVALID_ARG;
+    }
+    const int32_t grid_stride = G + 2 * k + 1;
+    for (int32_t d = 0; d < D_in; ++d) {
+        const float* t = grid + (size_t)d * (size_t)grid_stride;
+        for (int32_t j = 0; j < grid_stride; ++j) {
+            if (!isfinite(t[j]) || (j > 0 && t[j] < t[j - 1])) {
+                return MLX_KANS_ERR_INVALID_ARG;
+            }
+        }
+        if (!(t[G + k] > t[k])) {
+            return MLX_KANS_ERR_INVALID_ARG;
+        }
+    }
+    return MLX_KANS_OK;
+}
+
 mlx_kans_status_t mlx_kans_bspline_basis_cpu(
     const float* x,
     const float* grid,
@@ -86,6 +116,10 @@ mlx_kans_status_t mlx_kans_bspline_basis_cpu(
     if (!x || !grid || !out || B <= 0 || D_in <= 0 || G <= 0 || k < 1 || k > 15 ||
         G > INT32_MAX - 2 * k - 1) {
         return MLX_KANS_ERR_INVALID_ARG;
+    }
+    mlx_kans_status_t gst = mlx_kans_validate_bspline_grid(grid, D_in, G, k);
+    if (gst != MLX_KANS_OK) {
+        return gst;
     }
     const int32_t K = G + k;
     const int32_t grid_stride = G + 2 * k + 1;
@@ -103,7 +137,11 @@ mlx_kans_status_t mlx_kans_bspline_basis_cpu(
             const float* t = grid + (size_t)d * grid_stride;
             float xv = xb[d];
             float* od = ob + (size_t)d * K;
-            /* NaN-safe domain check: zero outside [t[k], t[G+k]] */
+            if (isnan(xv)) {
+                for (int32_t c = 0; c < K; ++c) od[c] = xv;
+                continue;
+            }
+            /* Zero outside [t[k], t[G+k]] */
             if (!(xv >= t[k] && xv <= t[G + k])) {
                 continue;
             }
@@ -132,12 +170,10 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
     float margin
 ) {
     if (!x || !out_grid || B <= 0 || D_in <= 0 || G <= 0 || k < 1 || k > 15 ||
-        G > INT32_MAX - 2 * k - 1 || !isfinite(grid_eps) || !isfinite(margin)) {
+        G > INT32_MAX - 2 * k - 1 || !isfinite(grid_eps) || !isfinite(margin) ||
+        grid_eps < 0.0f || grid_eps > 1.0f || margin < 0.0f) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
-    if (grid_eps < 0.0f) grid_eps = 0.0f;
-    if (grid_eps > 1.0f) grid_eps = 1.0f;
-    if (margin < 0.0f) margin = 0.0f;
 
     float* col = (float*)malloc((size_t)B * sizeof(float));
     float* interior = (float*)malloc((size_t)(G + 1) * sizeof(float));
@@ -388,6 +424,10 @@ mlx_kans_status_t mlx_kans_fit_bspline_coeffs(
         G_new > INT32_MAX - 2 * k - 1 || !isfinite(ridge_lambda) || ridge_lambda < 0.0f) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
+    mlx_kans_status_t gst = mlx_kans_validate_bspline_grid(new_grid, D_in, G_new, k);
+    if (gst != MLX_KANS_OK) {
+        return gst;
+    }
 
     const int32_t K = G_new + k;
     const int32_t grid_stride = G_new + 2 * k + 1;
@@ -412,18 +452,6 @@ mlx_kans_status_t mlx_kans_fit_bspline_coeffs(
         memset(ATY, 0, (size_t)K * (size_t)D_out * sizeof(double));
 
         const float* t = new_grid + (size_t)d * grid_stride;
-        for (int32_t j = 0; j < grid_stride; ++j) {
-            if (!isfinite(t[j]) || (j > 0 && t[j] < t[j - 1])) {
-                free(ATA);
-                free(ATY);
-                return MLX_KANS_ERR_INVALID_ARG;
-            }
-        }
-        if (!(t[G_new + k] > t[k])) {
-            free(ATA);
-            free(ATY);
-            return MLX_KANS_ERR_INVALID_ARG;
-        }
 
         /* Accumulate normal equations exploiting sparse support (only k+1 non-zeros) */
         for (int32_t b = 0; b < B; ++b) {

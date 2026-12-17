@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from .kernels import im2col_1d, im2col_2d
-from .layers import BakedLUTKANLayer, KANLayerBase, KANLinear, _ensure_mx
+from .layers import (
+    BakedLUTKANLayer,
+    KANLayerBase,
+    KANLinear,
+    _ensure_mx,
+    _set_dtype_preserving_bspline_grids,
+    _unfreeze_preserving_frozen_buffers,
+)
 
 
 def _require_int(v: int, name: str) -> int:
@@ -25,6 +32,58 @@ def _pair(v: Union[int, Tuple[int, int]], name: str = "arg") -> Tuple[int, int]:
     if isinstance(v, (tuple, list)) and len(v) == 2:
         return (_require_int(v[0], name), _require_int(v[1], name))
     raise ValueError(f"{name} must be an int or 2-tuple of ints, got {v!r}.")
+
+
+def _im2col_2d_mlx(
+    x: mx.array,
+    kernel_size: Tuple[int, int],
+    stride: Tuple[int, int],
+    padding: Tuple[int, int],
+    dilation: Tuple[int, int],
+) -> mx.array:
+    """Pure-MLX NHWC 2D im2col fallback for AMX/CPU execution."""
+    N, H, W, C = x.shape
+    kh, kw = kernel_size
+    sh, sw = stride
+    ph, pw = padding
+    dh, dw = dilation
+    H_out = (H + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    W_out = (W + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    if N == 0:
+        return mx.zeros((0, kh * kw * C), dtype=x.dtype)
+    if ph > 0 or pw > 0:
+        x = mx.pad(x, [(0, 0), (ph, ph), (pw, pw), (0, 0)])
+    patches = []
+    for ky in range(kh):
+        y0 = ky * dh
+        y1 = y0 + sh * H_out
+        for kx in range(kw):
+            x0 = kx * dw
+            x1 = x0 + sw * W_out
+            patches.append(x[:, y0:y1:sh, x0:x1:sw, :])
+    return mx.concatenate(patches, axis=-1).reshape(N * H_out * W_out, kh * kw * C)
+
+
+def _im2col_1d_mlx(
+    x: mx.array,
+    kernel_size: int,
+    stride: int,
+    padding: int,
+    dilation: int,
+) -> mx.array:
+    """Pure-MLX NLC 1D im2col fallback for AMX/CPU execution."""
+    N, L, C = x.shape
+    L_out = (L + 2 * padding - dilation * (kernel_size - 1) - 1) // stride + 1
+    if N == 0:
+        return mx.zeros((0, kernel_size * C), dtype=x.dtype)
+    if padding > 0:
+        x = mx.pad(x, [(0, 0), (padding, padding), (0, 0)])
+    patches = []
+    for ki in range(kernel_size):
+        s0 = ki * dilation
+        s1 = s0 + stride * L_out
+        patches.append(x[:, s0:s1:stride, :])
+    return mx.concatenate(patches, axis=-1).reshape(N * L_out, kernel_size * C)
 
 
 class KANConv2d(nn.Module):
@@ -81,9 +140,23 @@ class KANConv2d(nn.Module):
         if H_out <= 0 or W_out <= 0:
             raise ValueError(f"Invalid output spatial size ({H_out}, {W_out}) for input ({H}, {W}).")
 
-        cols = im2col_2d(x, self.kernel_size, self.stride, self.padding, self.dilation)
+        if getattr(self.kan, "backend", None) == "amx" or not mx.metal.is_available():
+            cols = _im2col_2d_mlx(x, self.kernel_size, self.stride, self.padding, self.dilation)
+        else:
+            cols = im2col_2d(x, self.kernel_size, self.stride, self.padding, self.dilation)
         out = _ensure_mx(self.kan(cols))
         return out.reshape(N, H_out, W_out, self.out_channels)
+
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)
 
     def compile_for_inference(
         self,
@@ -91,7 +164,7 @@ class KANConv2d(nn.Module):
         x_range: Tuple[float, float] = (-3.0, 3.0),
         interp: str = "linear",
         dtype: Optional[mx.Dtype] = None,
-        backend: str = "metal",
+        backend: Optional[str] = None,
     ) -> "KANConv2d":
         """Replace inner KAN layer with a baked LUT layer for inference."""
         if isinstance(self.kan, BakedLUTKANLayer):
@@ -155,9 +228,23 @@ class KANConv1d(nn.Module):
         L_out = (L + 2 * self.padding - self.dilation * (self.kernel_size - 1) - 1) // self.stride + 1
         if L_out <= 0:
             raise ValueError(f"Invalid output length {L_out} for input length {L}.")
-        cols = im2col_1d(x, self.kernel_size, self.stride, self.padding, self.dilation)
+        if getattr(self.kan, "backend", None) == "amx" or not mx.metal.is_available():
+            cols = _im2col_1d_mlx(x, self.kernel_size, self.stride, self.padding, self.dilation)
+        else:
+            cols = im2col_1d(x, self.kernel_size, self.stride, self.padding, self.dilation)
         out = _ensure_mx(self.kan(cols))
         return out.reshape(N, L_out, self.out_channels)
+
+    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+        _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
+
+    def unfreeze(
+        self,
+        keys: Optional[Union[str, List[str]]] = None,
+        strict: bool = False,
+        recurse: bool = True,
+    ) -> nn.Module:
+        return _unfreeze_preserving_frozen_buffers(self, keys=keys, strict=strict, recurse=recurse)
 
     def compile_for_inference(
         self,
@@ -165,7 +252,7 @@ class KANConv1d(nn.Module):
         x_range: Tuple[float, float] = (-3.0, 3.0),
         interp: str = "linear",
         dtype: Optional[mx.Dtype] = None,
-        backend: str = "metal",
+        backend: Optional[str] = None,
     ) -> "KANConv1d":
         """Replace inner KAN layer with a baked LUT layer for inference."""
         if isinstance(self.kan, BakedLUTKANLayer):

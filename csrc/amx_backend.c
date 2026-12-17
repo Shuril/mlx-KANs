@@ -16,6 +16,7 @@
 #include <string.h>
 #if defined(_WIN32)
 #include <malloc.h>
+#include <windows.h>
 #endif
 
 #if defined(__APPLE__) || defined(__unix__)
@@ -44,49 +45,6 @@
 #define MLX_KANS_USE_NEON 0
 #endif
 
-typedef struct {
-    float* basis_buf;
-    size_t basis_cap;
-    float* act_buf;
-    size_t act_cap;
-} mlx_kans_tls_scratch_t;
-
-#if MLX_KANS_HAS_PTHREAD
-static pthread_key_t g_tls_key;
-static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
-
-static void destroy_tls_scratch(void* ptr) {
-    mlx_kans_tls_scratch_t* s = (mlx_kans_tls_scratch_t*)ptr;
-    if (s) {
-        free(s->basis_buf);
-        free(s->act_buf);
-        free(s);
-    }
-}
-
-static void init_tls_key(void) {
-    pthread_key_create(&g_tls_key, destroy_tls_scratch);
-}
-
-static mlx_kans_tls_scratch_t* get_tls_scratch(void) {
-    pthread_once(&g_tls_once, init_tls_key);
-    mlx_kans_tls_scratch_t* s = (mlx_kans_tls_scratch_t*)pthread_getspecific(g_tls_key);
-    if (!s) {
-        s = (mlx_kans_tls_scratch_t*)calloc(1, sizeof(mlx_kans_tls_scratch_t));
-        if (s && pthread_setspecific(g_tls_key, s) != 0) {
-            free(s);
-            return NULL;
-        }
-    }
-    return s;
-}
-#else
-static _Thread_local mlx_kans_tls_scratch_t g_tls_fallback = {NULL, 0, NULL, 0};
-static mlx_kans_tls_scratch_t* get_tls_scratch(void) {
-    return &g_tls_fallback;
-}
-#endif
-
 static void* aligned_alloc_64(size_t bytes) {
 #if defined(_WIN32)
     return _aligned_malloc(bytes, 64);
@@ -106,6 +64,85 @@ static void aligned_free_64(void* ptr) {
     free(ptr);
 #endif
 }
+
+typedef struct {
+    float* basis_buf;
+    size_t basis_cap;
+    float* act_buf;
+    size_t act_cap;
+} mlx_kans_tls_scratch_t;
+
+#if MLX_KANS_HAS_PTHREAD
+static pthread_key_t g_tls_key;
+static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
+static int g_tls_key_ok = 0;
+
+static void destroy_tls_scratch(void* ptr) {
+    mlx_kans_tls_scratch_t* s = (mlx_kans_tls_scratch_t*)ptr;
+    if (s) {
+        aligned_free_64(s->basis_buf);
+        aligned_free_64(s->act_buf);
+        free(s);
+    }
+}
+
+static void init_tls_key(void) {
+    if (pthread_key_create(&g_tls_key, destroy_tls_scratch) == 0) {
+        g_tls_key_ok = 1;
+    }
+}
+
+static mlx_kans_tls_scratch_t* get_tls_scratch(void) {
+    pthread_once(&g_tls_once, init_tls_key);
+    if (!g_tls_key_ok) return NULL;
+    mlx_kans_tls_scratch_t* s = (mlx_kans_tls_scratch_t*)pthread_getspecific(g_tls_key);
+    if (!s) {
+        s = (mlx_kans_tls_scratch_t*)calloc(1, sizeof(mlx_kans_tls_scratch_t));
+        if (s && pthread_setspecific(g_tls_key, s) != 0) {
+            free(s);
+            return NULL;
+        }
+    }
+    return s;
+}
+#elif defined(_WIN32)
+static DWORD g_fls_index = FLS_OUT_OF_INDEXES;
+static INIT_ONCE g_fls_once = INIT_ONCE_STATIC_INIT;
+
+static VOID WINAPI destroy_tls_scratch_win(PVOID ptr) {
+    mlx_kans_tls_scratch_t* s = (mlx_kans_tls_scratch_t*)ptr;
+    if (s) {
+        aligned_free_64(s->basis_buf);
+        aligned_free_64(s->act_buf);
+        free(s);
+    }
+}
+
+static BOOL CALLBACK init_fls_index(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    g_fls_index = FlsAlloc(destroy_tls_scratch_win);
+    return TRUE;
+}
+
+static mlx_kans_tls_scratch_t* get_tls_scratch(void) {
+    InitOnceExecuteOnce(&g_fls_once, init_fls_index, NULL, NULL);
+    if (g_fls_index == FLS_OUT_OF_INDEXES) return NULL;
+    mlx_kans_tls_scratch_t* s = (mlx_kans_tls_scratch_t*)FlsGetValue(g_fls_index);
+    if (!s) {
+        s = (mlx_kans_tls_scratch_t*)calloc(1, sizeof(mlx_kans_tls_scratch_t));
+        if (s && !FlsSetValue(g_fls_index, s)) {
+            free(s);
+            return NULL;
+        }
+    }
+    return s;
+}
+#else
+static _Thread_local mlx_kans_tls_scratch_t g_tls_fallback = {NULL, 0, NULL, 0};
+static mlx_kans_tls_scratch_t* get_tls_scratch(void) {
+    return &g_tls_fallback;
+}
+#endif
 
 static float* grow_aligned_buf(float** buf, size_t* cap, size_t count) {
     if (count > *cap) {
@@ -377,8 +414,14 @@ static inline float safe_div_f(float a, float b) {
 static inline int32_t find_span_fast(const float* t, int32_t G, int32_t k, float x) {
     int32_t lo = k;
     int32_t hi = G + k - 1;
-    if (x <= t[lo]) return lo;
-    if (x >= t[hi + 1]) return hi;
+    if (x <= t[lo]) {
+        while (lo < hi && t[lo] == t[lo + 1]) lo++;
+        return lo;
+    }
+    if (x >= t[hi + 1]) {
+        while (hi > lo && t[hi] == t[hi + 1]) hi--;
+        return hi;
+    }
     while (lo < hi) {
         int32_t mid = lo + ((hi - lo + 1) >> 1);
         if (x < t[mid]) hi = mid - 1;
@@ -411,6 +454,11 @@ static void amx_bspline_fill_rows(
             float* out_b = basis + (size_t)b * DK;
             for (int32_t d = 0; d < D_in; ++d) {
                 float xv = xb[d];
+                if (isnan(xv)) {
+                    float* dst_nan = out_b + (size_t)d * K;
+                    for (int32_t c = 0; c < K; ++c) dst_nan[c] = xv;
+                    continue;
+                }
                 const float* t = grid + (size_t)d * grid_stride;
                 if (!(xv >= t[3] && xv <= t[G + 3])) continue;
                 int32_t s = find_span_fast(t, G, 3, xv);
@@ -448,6 +496,11 @@ static void amx_bspline_fill_rows(
             float* out_b = basis + (size_t)b * DK;
             for (int32_t d = 0; d < D_in; ++d) {
                 float xv = xb[d];
+                if (isnan(xv)) {
+                    float* dst_nan = out_b + (size_t)d * K;
+                    for (int32_t c = 0; c < K; ++c) dst_nan[c] = xv;
+                    continue;
+                }
                 const float* t = grid + (size_t)d * grid_stride;
                 if (!(xv >= t[2] && xv <= t[G + 2])) continue;
                 int32_t s = find_span_fast(t, G, 2, xv);
@@ -475,6 +528,11 @@ static void amx_bspline_fill_rows(
             float* out_b = basis + (size_t)b * DK;
             for (int32_t d = 0; d < D_in; ++d) {
                 float xv = xb[d];
+                if (isnan(xv)) {
+                    float* dst_nan = out_b + (size_t)d * K;
+                    for (int32_t c = 0; c < K; ++c) dst_nan[c] = xv;
+                    continue;
+                }
                 const float* t = grid + (size_t)d * grid_stride;
                 if (!(xv >= t[1] && xv <= t[G + 1])) continue;
                 int32_t s = find_span_fast(t, G, 1, xv);
@@ -493,6 +551,11 @@ static void amx_bspline_fill_rows(
             float* out_b = basis + (size_t)b * DK;
             for (int32_t d = 0; d < D_in; ++d) {
                 float xv = xb[d];
+                if (isnan(xv)) {
+                    float* dst_nan = out_b + (size_t)d * K;
+                    for (int32_t c = 0; c < K; ++c) dst_nan[c] = xv;
+                    continue;
+                }
                 const float* t = grid + (size_t)d * grid_stride;
                 if (!(xv >= t[k] && xv <= t[G + k])) continue;
                 int32_t s = find_span_fast(t, G, k, xv);
@@ -551,6 +614,10 @@ mlx_kans_status_t mlx_kans_amx_bspline_forward(
         k < 1 || k > 15 || G > INT32_MAX - 2 * k - 1 || !valid_base_act(base_act)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
+    mlx_kans_status_t gst = mlx_kans_validate_bspline_grid(grid, D_in, G, k);
+    if (gst != MLX_KANS_OK) {
+        return gst;
+    }
 
     const int32_t K = G + k;
     int32_t DK = 0;
@@ -569,6 +636,10 @@ mlx_kans_status_t mlx_kans_amx_bspline_forward(
 
             for (int32_t d = 0; d < D_in; ++d) {
                 float xv = xb[d];
+                if (isnan(xv)) {
+                    for (int32_t o = 0; o < D_out; ++o) yb[o] += xv;
+                    continue;
+                }
                 const float* t = grid + (size_t)d * grid_stride;
                 if (!(xv >= t[k] && xv <= t[G + k])) continue;
                 int32_t s = find_span_fast(t, G, k, xv);
@@ -869,6 +940,11 @@ static void amx_relukan_fill_rows(
         float* ob = basis + (size_t)b * DK;
         for (int32_t d = 0; d < D_in; ++d) {
             float xv = xb[d];
+            if (isnan(xv)) {
+                float* dst_nan = ob + (size_t)d * K;
+                for (int32_t c = 0; c < K; ++c) dst_nan[c] = xv;
+                continue;
+            }
             float pos = (xv - x_min) * inv_h;
             if (!(pos > min_pos && pos < max_pos)) {
                 continue;
@@ -960,6 +1036,10 @@ mlx_kans_status_t mlx_kans_amx_relukan_forward(
             memset(yb, 0, (size_t)D_out * sizeof(float));
             for (int32_t d = 0; d < D_in; ++d) {
                 float xv = xb[d];
+                if (isnan(xv)) {
+                    for (int32_t o = 0; o < D_out; ++o) yb[o] += xv;
+                    continue;
+                }
                 float pos = (xv - x_min) * inv_h;
                 if (!(pos > min_pos && pos < max_pos)) continue;
                 int64_t i0 = (int64_t)floor((double)pos);
@@ -1457,7 +1537,7 @@ mlx_kans_status_t mlx_kans_amx_poly_forward(
     if (poly_type == 5 && alpha <= -1.0f) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
-    if (poly_type == 7 && alpha <= -0.5f) {
+    if (poly_type == 7 && (alpha <= -0.5f || alpha == 0.0f)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
 
@@ -2197,7 +2277,7 @@ static int amx_wav_tiled_rows(
                     }
 #endif
                     for (; o < D_out; ++o) {
-                        float u = two_pi * (xv - m_row[o]) * is_row[o];
+                        float u = two_pi * ((xv - m_row[o]) * is_row[o]);
                         u_row[o] = u;
                         s_row[o] = (isinf(u) || fabsf(u) < 1e-3f) ? 0.0f : u;
                     }

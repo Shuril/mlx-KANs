@@ -59,15 +59,19 @@ def test_nan_safety_bspline_cpu_amx_metal():
     x_np = np.array([[0.1, np.nan, -0.5, 0.2], [np.inf, -np.inf, 0.0, 0.3]], dtype=np.float32)
     mx.eval(layer.parameters())
 
-    # Should not hang or crash on NaN / Inf
+    # NaN must propagate while +/-Inf outside knot domain evaluates to finite 0
     b_cpu = native.bspline_basis_cpu(x_np, layer.grid, G=5, k=3)
-    assert np.isfinite(b_cpu).all()
+    assert np.all(np.isnan(b_cpu[0, 1]))
+    assert np.all(np.isfinite(b_cpu[1]))
     y_amx = layer.forward_amx(x_np)
-    assert np.isfinite(y_amx).all()
+    assert np.all(np.isnan(y_amx[0]))
+    assert np.all(np.isfinite(y_amx[1]))
     y_gpu = layer(mx.array(x_np))
     mx.eval(y_gpu)
-    assert np.isfinite(np.asarray(y_gpu)).all()
-    np.testing.assert_allclose(y_amx, np.asarray(y_gpu), rtol=1e-4, atol=1e-4)
+    y_gpu_np = np.asarray(y_gpu)
+    assert np.all(np.isnan(y_gpu_np[0]))
+    assert np.all(np.isfinite(y_gpu_np[1]))
+    np.testing.assert_allclose(y_amx[1], y_gpu_np[1], rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("wavelet", ["mexican_hat", "morlet", "dog", "shannon"])

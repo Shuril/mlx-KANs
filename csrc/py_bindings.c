@@ -521,7 +521,10 @@ static PyObject* py_metal_device_info(PyObject* self, PyObject* Py_UNUSED(ignore
     (void)self;
 #if MLX_KANS_HAS_METAL
     mlx_kans_metal_device_info_t info;
-    mlx_kans_status_t st = mlx_kans_metal_get_device_info(&info);
+    mlx_kans_status_t st;
+    Py_BEGIN_ALLOW_THREADS
+    st = mlx_kans_metal_get_device_info(&info);
+    Py_END_ALLOW_THREADS
     if (st != MLX_KANS_OK) {
         raise_status_error(st, "metal_device_info");
         return NULL;
@@ -541,6 +544,8 @@ static PyObject* py_metal_device_info(PyObject* self, PyObject* Py_UNUSED(ignore
 #endif
 }
 
+/* Direct Metal API uses output-major weight layouts:
+ * w_spl/lut/coef [D_out, D_in, K], w_base [D_out, D_in]. */
 static PyObject* py_metal_bspline_forward(PyObject* self, PyObject* args) {
     (void)self;
 #if MLX_KANS_HAS_METAL

@@ -39,7 +39,7 @@ The C11 code (with Objective-C wrapper) in `csrc/` is used to update/extend spli
 
 Non-Python programs can use `mlx-KANs` via `libmlx_kans.dylib`. `BakedLUT` KAN layers allow fast inference by replacing the KAN edge functions with $L$-point lookup tables.
 
-`mlx-KANs` includes 562 tests to check for correctness and good behavior.
+`mlx-KANs` includes 584 tests to check for correctness and good behavior.
 
 # Research impact statement
 
