@@ -1,18 +1,16 @@
 """End-to-end MLX training, convergence, and architecture tests for all KAN types."""
 
-import math
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 import pytest
+from mlx import nn
 
 from mlx_kans import (
     KAN,
-    KANAttention,
+    KANGRU,
     KANConv1d,
     KANConv2d,
-    KANGRU,
     KATBlock,
     MultKANLayer,
 )
@@ -35,7 +33,7 @@ def _train_feynman_regression(model, steps=120, lr=2e-2):
 
     init_loss = float(loss_fn(model, x, y).item())
     for _ in range(steps):
-        loss, grads = loss_and_grad(model, x, y)
+        _loss, grads = loss_and_grad(model, x, y)
         opt.update(model, grads)
         mx.eval(model.parameters(), opt.state)
     final_loss = float(loss_fn(model, x, y).item())
@@ -81,7 +79,7 @@ def test_all_kan_variants_train_and_converge(variant):
 def test_bspline_coarse_to_fine_grid_extension_and_symbolic():
     mx.random.seed(123)
     model = KAN([2, 6, 1], variant="bspline", grid_size=4, spline_order=3)
-    init_loss, mid_loss, x = _train_feynman_regression(model, steps=80, lr=2e-2)
+    init_loss, _mid_loss, x = _train_feynman_regression(model, steps=80, lr=2e-2)
     model.extend_grid(new_grid_size=8, x=x)
     assert model.layers[0].grid_size == 8
     _, final_loss, _ = _train_feynman_regression(model, steps=80, lr=1e-2)
@@ -122,7 +120,7 @@ def test_multkan_learns_multiplication():
     opt = optim.AdamW(learning_rate=2e-2)
     init_l = float(loss_fn(net, x, y).item())
     for _ in range(100):
-        l, g = lg(net, x, y)
+        _l, g = lg(net, x, y)
         opt.update(net, g)
         mx.eval(net.parameters(), opt.state)
     final_l = float(loss_fn(net, x, y).item())

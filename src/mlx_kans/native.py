@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -76,13 +76,13 @@ def _fast_f32_np(arr: Any) -> np.ndarray:
     return _to_f32_np(arr)
 
 
-def _act_id(base_act: Optional[str]) -> int:
+def _act_id(base_act: str | None) -> int:
     if base_act not in ACT_NAME_TO_ID:
         raise ValueError(f"Unknown base_act '{base_act}'.")
     return ACT_NAME_TO_ID[base_act]
 
 
-def _flatten_x_np(x: Any) -> Tuple[np.ndarray, Tuple[int, ...]]:
+def _flatten_x_np(x: Any) -> tuple[np.ndarray, tuple[int, ...]]:
     x_np = _fast_f32_np(x)
     if x_np.ndim < 1:
         raise ValueError(f"Expected input with ndim >= 1, got shape {x_np.shape}.")
@@ -125,7 +125,7 @@ def _validate_bspline_grid_np(g_np: np.ndarray, D_in: int, G: int, k: int) -> No
         raise ValueError("grid must have a non-degenerate active domain (t[G+k] > t[k]).")
 
 
-def metal_device_info() -> Dict[str, Any]:
+def metal_device_info() -> dict[str, Any]:
     """Return Apple Silicon Metal GPU properties directly from Metal framework."""
     return _mlx_kans_c.metal_device_info()
 
@@ -226,7 +226,7 @@ def fit_symbolic_1d(
     x: np.ndarray | mx.array,
     y: np.ndarray | mx.array,
     top_k: int = 3,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Fit top-k analytic symbolic functions y ~= a * f(b*x + c) + d in C."""
     x_np = _to_f32_np(x).reshape(-1)
     y_np = _to_f32_np(y).reshape(-1)
@@ -235,7 +235,7 @@ def fit_symbolic_1d(
     return _mlx_kans_c.fit_symbolic_1d(x_np, y_np, int(top_k))
 
 
-def edge_importance(y_edges: np.ndarray | mx.array) -> Tuple[np.ndarray, np.ndarray]:
+def edge_importance(y_edges: np.ndarray | mx.array) -> tuple[np.ndarray, np.ndarray]:
     """Compute per-edge L1 and L2 importance norms [D_out, D_in] using ARM64 NEON."""
     ye = _to_f32_np(y_edges)
     if ye.ndim != 3:
@@ -252,7 +252,7 @@ def edge_importance(y_edges: np.ndarray | mx.array) -> Tuple[np.ndarray, np.ndar
 def lut_eval_cpu(
     x: np.ndarray | mx.array,
     lut: np.ndarray | mx.array,
-    bias: Optional[np.ndarray | mx.array],
+    bias: np.ndarray | mx.array | None,
     x_min: float,
     x_max: float,
 ) -> np.ndarray:
@@ -289,11 +289,11 @@ def metal_bspline_forward(
     x: np.ndarray | mx.array,
     grid: np.ndarray | mx.array,
     w_spl: np.ndarray | mx.array,
-    w_base: Optional[np.ndarray | mx.array],
-    bias: Optional[np.ndarray | mx.array],
+    w_base: np.ndarray | mx.array | None,
+    bias: np.ndarray | mx.array | None,
     G: int,
     k: int,
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
 ) -> np.ndarray:
     """Direct Objective-C/Metal GPU execution of B-spline KAN forward.
 
@@ -336,7 +336,7 @@ def metal_bspline_forward(
 def metal_lut_forward(
     x: np.ndarray | mx.array,
     lut: np.ndarray | mx.array,
-    bias: Optional[np.ndarray | mx.array],
+    bias: np.ndarray | mx.array | None,
     x_min: float,
     x_max: float,
 ) -> np.ndarray:
@@ -373,7 +373,7 @@ def metal_lut_forward(
 def metal_cheby_forward(
     x: np.ndarray | mx.array,
     coef: np.ndarray | mx.array,
-    bias: Optional[np.ndarray | mx.array],
+    bias: np.ndarray | mx.array | None,
     kind: int = 1,
 ) -> np.ndarray:
     """Direct Objective-C/Metal GPU execution of Chebyshev KAN forward.
@@ -413,11 +413,11 @@ def amx_bspline_forward(
     x: np.ndarray | mx.array,
     grid: np.ndarray | mx.array,
     w_spl: np.ndarray | mx.array,
-    w_base: Optional[np.ndarray | mx.array],
-    bias: Optional[np.ndarray | mx.array],
+    w_base: np.ndarray | mx.array | None,
+    bias: np.ndarray | mx.array | None,
     G: int,
     k: int,
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
 ) -> np.ndarray:
     """B-Spline KAN forward via ARM64 NEON sparse Cox-de Boor + Apple AMX cblas_sgemm."""
     x_np, orig = _flatten_x_np(x)
@@ -456,10 +456,10 @@ def amx_rbf_forward(
     centers: np.ndarray | mx.array,
     inv_scale: np.ndarray | mx.array,
     w_rbf: np.ndarray | mx.array,
-    w_base: Optional[np.ndarray | mx.array],
-    bias: Optional[np.ndarray | mx.array],
+    w_base: np.ndarray | mx.array | None,
+    bias: np.ndarray | mx.array | None,
     mode: str = "gaussian",
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
 ) -> np.ndarray:
     """FastKAN (Gaussian RBF) / FasterKAN (RSWAF) forward via Apple vForce + AMX."""
     if mode not in ("gaussian", "rswaf"):
@@ -504,13 +504,13 @@ def amx_rbf_forward(
 def amx_relukan_forward(
     x: np.ndarray | mx.array,
     w_relu: np.ndarray | mx.array,
-    w_base: Optional[np.ndarray | mx.array],
-    bias: Optional[np.ndarray | mx.array],
+    w_base: np.ndarray | mx.array | None,
+    bias: np.ndarray | mx.array | None,
     G: int,
     k: int,
     x_min: float = -1.0,
     x_max: float = 1.0,
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
 ) -> np.ndarray:
     """Sparse ReLU-KAN forward via NEON + Apple AMX cblas_sgemm."""
     x_np, orig = _flatten_x_np(x)
@@ -560,13 +560,13 @@ def amx_relukan_forward(
 def amx_poly_forward(
     x: np.ndarray | mx.array,
     w_poly: np.ndarray | mx.array,
-    w_base: Optional[np.ndarray | mx.array],
-    bias: Optional[np.ndarray | mx.array],
+    w_base: np.ndarray | mx.array | None,
+    bias: np.ndarray | mx.array | None,
     poly_type: str = "cheby1",
     alpha: float = 0.0,
     beta: float = 0.0,
     normalize: bool = True,
-    base_act: Optional[str] = None,
+    base_act: str | None = None,
 ) -> np.ndarray:
     """Orthogonal/Classical Polynomial KAN forward via Apple vForce + AMX."""
     if poly_type not in POLY_NAME_TO_ID:
@@ -621,9 +621,9 @@ def amx_poly_forward(
 def amx_fourier_forward(
     x: np.ndarray | mx.array,
     w_fourier: np.ndarray | mx.array,
-    w_base: Optional[np.ndarray | mx.array],
-    bias: Optional[np.ndarray | mx.array],
-    base_act: Optional[str] = None,
+    w_base: np.ndarray | mx.array | None,
+    bias: np.ndarray | mx.array | None,
+    base_act: str | None = None,
 ) -> np.ndarray:
     """FourierKAN forward via single-sincos recurrence + Apple AMX."""
     x_np, orig = _flatten_x_np(x)
@@ -659,7 +659,7 @@ def amx_rational_forward(
     a: np.ndarray | mx.array,
     b: np.ndarray | mx.array,
     weight: np.ndarray | mx.array,
-    bias: Optional[np.ndarray | mx.array],
+    bias: np.ndarray | mx.array | None,
 ) -> np.ndarray:
     """Safe Pade Rational Group-KAN (KAT / GRKAN) forward via Horner + Apple AMX."""
     x_np, orig = _flatten_x_np(x)
@@ -698,7 +698,7 @@ def amx_rational_forward(
 def amx_lut_forward(
     x: np.ndarray | mx.array,
     lut: np.ndarray | mx.array,
-    bias: Optional[np.ndarray | mx.array],
+    bias: np.ndarray | mx.array | None,
     x_min: float,
     x_max: float,
     interp: str = "linear",
@@ -737,10 +737,10 @@ def amx_wav_forward(
     w_wav: np.ndarray | mx.array,
     mu: np.ndarray | mx.array,
     scale: np.ndarray | mx.array,
-    w_base: Optional[np.ndarray | mx.array],
-    bias: Optional[np.ndarray | mx.array],
+    w_base: np.ndarray | mx.array | None,
+    bias: np.ndarray | mx.array | None,
     wavelet: str = "mexican_hat",
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
 ) -> np.ndarray:
     """Wavelet KAN forward on CPU (with AMX for base branch)."""
     if wavelet not in WAVELET_NAME_TO_ID:

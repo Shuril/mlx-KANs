@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Tuple
 
 import mlx.core as mx
 
@@ -24,13 +23,13 @@ def _read_metal_text(filename: str) -> str:
 
 
 @lru_cache(maxsize=32)
-def parse_metal_file(filename: str) -> Tuple[str, Dict[str, str]]:
+def parse_metal_file(filename: str) -> tuple[str, dict[str, str]]:
     """Parse a .metal file into (header_source, {kernel_name: kernel_body})."""
     common = _read_metal_text("common.metal")
     raw = _read_metal_text(filename)
 
     header_lines = [common, "\n"]
-    kernels: Dict[str, list[str]] = {}
+    kernels: dict[str, list[str]] = {}
     current_kernel: str | None = None
     in_header = False
 
@@ -63,8 +62,8 @@ _SUPPORTS_COMPILE_OPTIONS: bool | None = None
 def get_metal_kernel(
     filename: str,
     kernel_name: str,
-    input_names: Tuple[str, ...],
-    output_names: Tuple[str, ...],
+    input_names: tuple[str, ...],
+    output_names: tuple[str, ...],
     atomic_outputs: bool = False,
     ensure_row_contiguous: bool = True,
     math_mode: str = "safe",
@@ -105,7 +104,7 @@ def get_metal_kernel(
     )
 
 
-def choose_tg_2d(gx: int, gy: int, max_x: int = 32, max_y: int = 8) -> Tuple[int, int, int]:
+def choose_tg_2d(gx: int, gy: int, max_x: int = 32, max_y: int = 8) -> tuple[int, int, int]:
     """Choose Apple Silicon SIMD-friendly 2D threadgroup dimensions."""
     tx = max(1, min(max_x, max(1, gx)))
     ty = max(1, min(max_y, max(1, gy)))
@@ -116,7 +115,7 @@ def choose_tg_2d(gx: int, gy: int, max_x: int = 32, max_y: int = 8) -> Tuple[int
     return (tx, ty, 1)
 
 
-def choose_tg_3d(gx: int, gy: int, gz: int) -> Tuple[int, int, int]:
+def choose_tg_3d(gx: int, gy: int, gz: int) -> tuple[int, int, int]:
     tx = min(32, max(1, gx))
     ty = min(8, max(1, gy))
     tz = min(4, max(1, gz))

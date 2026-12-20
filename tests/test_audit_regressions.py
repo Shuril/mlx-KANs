@@ -4,23 +4,23 @@ import threading
 import traceback
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
 import numpy as np
 import pytest
+from mlx import nn
 
 import mlx_kans
 from mlx_kans import _mlx_kans_c, kernels, native
 from mlx_kans.attention import KANAttention, KATBlock
-from mlx_kans.kernels._loader import choose_tg_2d
 from mlx_kans.conv import KANConv1d, KANConv2d
+from mlx_kans.kernels._loader import choose_tg_2d
 from mlx_kans.layers import (
-    BSplineKANLayer,
     BakedLUTKANLayer,
     BernsteinKANLayer,
+    BSplineKANLayer,
     ChebyKANLayer,
-    FastKANLayer,
     FasterKANLayer,
+    FastKANLayer,
     FourierKANLayer,
     HermiteKANLayer,
     JacobiKANLayer,
@@ -33,7 +33,7 @@ from mlx_kans.layers import (
     WavKANLayer,
     _clone_norm,
 )
-from mlx_kans.models import BakedKAN, KAN
+from mlx_kans.models import KAN, BakedKAN
 from mlx_kans.recurrent import KANGRU
 
 
@@ -342,7 +342,7 @@ class TestOptimizedKernelsCorrectness:
                 w = mx.sin(mx.arange(out.size, dtype=mx.float32).reshape(out.shape) + 0.5)
                 return mx.sum(out.astype(mx.float32) * w)
 
-            gx = mx.grad(lambda z: loss_fn(layer, z))(x)
+            gx = mx.grad(lambda z, m=layer: loss_fn(m, z))(x)
             mx.eval(gx)
             gx_np = np.asarray(gx, dtype=np.float32)
             assert np.all(np.isfinite(gx_np)), f"{name}/{act} dx non-finite"
@@ -440,7 +440,7 @@ class TestOptimizedKernelsCorrectness:
                     diff = float(np.max(np.abs(out - refs[idx])))
                     if diff > 1e-5:
                         errors.append(f"tid={tid} idx={idx} diff={diff}")
-            except Exception:
+            except Exception:  # noqa: BLE001
                 errors.append(traceback.format_exc())
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
@@ -458,7 +458,9 @@ class TestDeepAuditAndOptimizationRegressions:
             wk = WavKANLayer(5, 7, wavelet=wname, base_activation="none")
             wk.scale = mx.full((5, 7), 1e-7, dtype=mx.float32)
             x_in = mx.array(rng.uniform(-1e-5, 1e-5, (9, 5)).astype(np.float32))
-            g_sc = mx.grad(lambda s: mx.sum(kernels.wav_kan(x_in, wk.w_wav, wk.mu, s, None, None, wavelet=wname)))(wk.scale)
+            g_sc = mx.grad(
+                lambda s, inp=x_in, m=wk, w=wname: mx.sum(kernels.wav_kan(inp, m.w_wav, m.mu, s, None, None, wavelet=w))
+            )(wk.scale)
             mx.eval(g_sc)
             assert float(mx.max(mx.abs(g_sc)).item()) == 0.0
 
@@ -474,8 +476,8 @@ class TestDeepAuditAndOptimizationRegressions:
                     ya = wk.forward_amx(x_np)
                     mx.eval(ym)
                     assert float(np.max(np.abs(np.asarray(ym) - ya))) < 5e-4
-                    gx = mx.grad(lambda z: mx.sum(wk(z) * cot))(x_mx)
-                    _, grads = nn.value_and_grad(wk, lambda m, z: mx.sum(m(z) * cot))(wk, x_mx)
+                    gx = mx.grad(lambda z, m=wk, c=cot: mx.sum(m(z) * c))(x_mx)
+                    _, grads = nn.value_and_grad(wk, lambda m, z, c=cot: mx.sum(m(z) * c))(wk, x_mx)
                     mx.eval(gx, grads)
                     assert mx.all(mx.isfinite(gx)).item()
                     for _, g in mlx.utils.tree_flatten(grads):
@@ -490,10 +492,10 @@ class TestDeepAuditAndOptimizationRegressions:
             wk = WavKANLayer(3, 5, wavelet="morlet", base_activation="silu")
             mx.eval(wk.parameters())
 
-            def loss_fn(m, z):
-                return mx.sum(m(z) * cot)
+            def loss_fn(m, z, c=cot):
+                return mx.sum(m(z) * c)
 
-            gx = mx.grad(lambda z: loss_fn(wk, z))(x)
+            gx = mx.grad(lambda z, m=wk: loss_fn(m, z))(x)
             _, grads = nn.value_and_grad(wk, loss_fn)(wk, x)
             mx.eval(gx, grads)
 
@@ -531,7 +533,9 @@ class TestDeepAuditAndOptimizationRegressions:
 
             x, a, b, cot = mx.array(x_np), mx.array(a_np), mx.array(b_np), mx.array(cot_np)
             y = kernels.rational_activation(x, a, b)
-            gx, ga, gb = mx.grad(lambda x_, a_, b_: mx.sum(kernels.rational_activation(x_, a_, b_) * cot), argnums=(0, 1, 2))(x, a, b)
+            gx, ga, gb = mx.grad(
+                lambda x_, a_, b_, c=cot: mx.sum(kernels.rational_activation(x_, a_, b_) * c), argnums=(0, 1, 2)
+            )(x, a, b)
             mx.eval(y, gx, ga, gb)
 
             # Compare forward against AMX with identity weight
@@ -821,7 +825,7 @@ class TestDeepAuditAndOptimizationRegressions:
                         )
                     else:
                         y = layer(x)
-                        gx = mx.grad(lambda z: mx.sum(layer(z).astype(mx.float32)))(x)
+                        gx = mx.grad(lambda z, m=layer: mx.sum(m(z).astype(mx.float32)))(x)
                         mx.eval(y, gx)
                         assert y.dtype == dt and gx.dtype == dt
                         assert mx.all(mx.isfinite(y)).item() and mx.all(mx.isfinite(gx)).item()
@@ -868,8 +872,8 @@ class TestDeepAuditAndOptimizationRegressions:
             for attr in ("w_rbf", "w_relu", "w_poly", "w_fourier", "w_base", "bias", "centers", "inv_scale"):
                 if hasattr(lg, attr):
                     setattr(lf, attr, getattr(lg, attr))
-            gg = mx.grad(lambda a: mx.sum(lg(a)))(x)
-            gf = mx.grad(lambda a: mx.sum(lf(a)))(x)
+            gg = mx.grad(lambda a, m=lg: mx.sum(m(a)))(x)
+            gf = mx.grad(lambda a, m=lf: mx.sum(m(a)))(x)
             mx.eval(gg, gf)
             gg_np, gf_np = np.asarray(gg), np.asarray(gf)
             if cls is FourierKANLayer:

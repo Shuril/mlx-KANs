@@ -12,48 +12,48 @@ from __future__ import annotations
 import math
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx import nn
 from scipy import interpolate
 
 from mlx_kans import (
+    KANGRU,
+    KATFFN,
     BakedLUTKANLayer,
     DeepKAN,
     KANAttention,
     KANConv1d,
     KANConv2d,
-    KANGRU,
     KANLinear,
     KATBlock,
-    KATFFN,
     MultKANLayer,
     native,
 )
 
 ALL_LAYER_SPECS = [
-    ("bspline", dict(variant="bspline", grid_size=5, spline_order=3, base_activation="silu")),
-    ("fast_no_ln", dict(variant="fast", num_grids=6, use_layernorm=False, base_activation="silu")),
-    ("fast_ln", dict(variant="fast", num_grids=6, use_layernorm=True, base_activation="silu")),
-    ("faster", dict(variant="faster", num_grids=6, use_layernorm=False)),
-    ("relukan", dict(variant="relukan", grid_size=5, k=3, base_activation="silu")),
-    ("cheby1", dict(variant="chebyshev", kind=1, degree=5, base_activation="silu")),
-    ("cheby2", dict(variant="chebyshev", kind=2, degree=5)),
-    ("legendre", dict(variant="legendre", degree=5)),
-    ("jacobi", dict(variant="jacobi", degree=5, alpha=0.5, beta=1.5)),
-    ("gegenbauer", dict(variant="gegenbauer", degree=5, lam=1.5)),
-    ("hermite_prob_norm", dict(variant="hermite", degree=5, physicists=False, normalize=True)),
-    ("hermite_phys_unnorm", dict(variant="hermite", degree=4, physicists=True, normalize=False)),
-    ("laguerre_damped", dict(variant="laguerre", degree=5, alpha=0.5, damped=True)),
-    ("laguerre_undamped", dict(variant="laguerre", degree=4, alpha=0.5, damped=False)),
-    ("bernstein", dict(variant="bernstein", degree=5)),
-    ("fourier", dict(variant="fourier", grid_size=5, base_activation="silu")),
-    ("wav_mexican_hat", dict(variant="wav", wavelet="mexican_hat")),
-    ("wav_morlet", dict(variant="wav", wavelet="morlet")),
-    ("wav_dog", dict(variant="wav", wavelet="dog")),
-    ("wav_shannon", dict(variant="wav", wavelet="shannon")),
-    ("grkan_gelu", dict(variant="grkan", num_groups=2, init="gelu")),
-    ("grkan_identity", dict(variant="grkan", num_groups=2, init="identity")),
+    ("bspline", {"variant": "bspline", "grid_size": 5, "spline_order": 3, "base_activation": "silu"}),
+    ("fast_no_ln", {"variant": "fast", "num_grids": 6, "use_layernorm": False, "base_activation": "silu"}),
+    ("fast_ln", {"variant": "fast", "num_grids": 6, "use_layernorm": True, "base_activation": "silu"}),
+    ("faster", {"variant": "faster", "num_grids": 6, "use_layernorm": False}),
+    ("relukan", {"variant": "relukan", "grid_size": 5, "k": 3, "base_activation": "silu"}),
+    ("cheby1", {"variant": "chebyshev", "kind": 1, "degree": 5, "base_activation": "silu"}),
+    ("cheby2", {"variant": "chebyshev", "kind": 2, "degree": 5}),
+    ("legendre", {"variant": "legendre", "degree": 5}),
+    ("jacobi", {"variant": "jacobi", "degree": 5, "alpha": 0.5, "beta": 1.5}),
+    ("gegenbauer", {"variant": "gegenbauer", "degree": 5, "lam": 1.5}),
+    ("hermite_prob_norm", {"variant": "hermite", "degree": 5, "physicists": False, "normalize": True}),
+    ("hermite_phys_unnorm", {"variant": "hermite", "degree": 4, "physicists": True, "normalize": False}),
+    ("laguerre_damped", {"variant": "laguerre", "degree": 5, "alpha": 0.5, "damped": True}),
+    ("laguerre_undamped", {"variant": "laguerre", "degree": 4, "alpha": 0.5, "damped": False}),
+    ("bernstein", {"variant": "bernstein", "degree": 5}),
+    ("fourier", {"variant": "fourier", "grid_size": 5, "base_activation": "silu"}),
+    ("wav_mexican_hat", {"variant": "wav", "wavelet": "mexican_hat"}),
+    ("wav_morlet", {"variant": "wav", "wavelet": "morlet"}),
+    ("wav_dog", {"variant": "wav", "wavelet": "dog"}),
+    ("wav_shannon", {"variant": "wav", "wavelet": "shannon"}),
+    ("grkan_gelu", {"variant": "grkan", "num_groups": 2, "init": "gelu"}),
+    ("grkan_identity", {"variant": "grkan", "num_groups": 2, "init": "identity"}),
 ]
 
 
@@ -118,16 +118,16 @@ def test_all_families_amx_metal_edges_and_live_grads(d_out, name, kw):
 @pytest.mark.parametrize(
     "name,kw",
     [
-        ("bspline_fused", dict(variant="bspline", grid_size=4, spline_order=3, base_activation="silu", backend="fused")),
-        ("bspline_gemm", dict(variant="bspline", grid_size=4, spline_order=3, base_activation="silu", backend="gemm")),
-        ("fast_fused", dict(variant="fast", num_grids=5, use_layernorm=False, base_activation="silu", backend="fused")),
-        ("fast_gemm", dict(variant="fast", num_grids=5, use_layernorm=False, base_activation="silu", backend="gemm")),
-        ("gegenbauer_fused", dict(variant="gegenbauer", degree=4, lam=1.5, backend="fused")),
-        ("gegenbauer_gemm", dict(variant="gegenbauer", degree=4, lam=1.5, backend="gemm")),
-        ("fourier_fused", dict(variant="fourier", grid_size=4, backend="fused")),
-        ("fourier_gemm", dict(variant="fourier", grid_size=4, backend="gemm")),
-        ("wav_morlet", dict(variant="wav", wavelet="morlet")),
-        ("grkan_gelu", dict(variant="grkan", num_groups=2, init="gelu")),
+        ("bspline_fused", {"variant": "bspline", "grid_size": 4, "spline_order": 3, "base_activation": "silu", "backend": "fused"}),
+        ("bspline_gemm", {"variant": "bspline", "grid_size": 4, "spline_order": 3, "base_activation": "silu", "backend": "gemm"}),
+        ("fast_fused", {"variant": "fast", "num_grids": 5, "use_layernorm": False, "base_activation": "silu", "backend": "fused"}),
+        ("fast_gemm", {"variant": "fast", "num_grids": 5, "use_layernorm": False, "base_activation": "silu", "backend": "gemm"}),
+        ("gegenbauer_fused", {"variant": "gegenbauer", "degree": 4, "lam": 1.5, "backend": "fused"}),
+        ("gegenbauer_gemm", {"variant": "gegenbauer", "degree": 4, "lam": 1.5, "backend": "gemm"}),
+        ("fourier_fused", {"variant": "fourier", "grid_size": 4, "backend": "fused"}),
+        ("fourier_gemm", {"variant": "fourier", "grid_size": 4, "backend": "gemm"}),
+        ("wav_morlet", {"variant": "wav", "wavelet": "morlet"}),
+        ("grkan_gelu", {"variant": "grkan", "num_groups": 2, "init": "gelu"}),
     ],
     ids=lambda x: x if isinstance(x, str) else "",
 )

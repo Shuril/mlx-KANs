@@ -17,11 +17,11 @@ import numpy as np
 import pytest
 
 from mlx_kans.layers import (
-    BSplineKANLayer,
     BernsteinKANLayer,
+    BSplineKANLayer,
     ChebyKANLayer,
-    FastKANLayer,
     FasterKANLayer,
+    FastKANLayer,
     FourierKANLayer,
     HermiteKANLayer,
     JacobiKANLayer,
@@ -314,10 +314,8 @@ class TestIEEE754AndIntervalInvariants:
                     with np.errstate(over="ignore"):
                         dx = np.float32(xv - x_mid)
                         u = np.float32(float(dx) * float(scale) + float(half_max_u))
-                    if u < np.float32(0.0):
-                        u = np.float32(0.0)
-                    if u > max_u:
-                        u = max_u
+                    u = max(u, np.float32(0.0))
+                    u = min(u, max_u)
                     assert not math.isnan(float(u))
                     i0 = min(max(int(u), 0), L - 2)
                     i1 = i0 + 1

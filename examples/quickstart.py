@@ -1,17 +1,21 @@
 """End-to-end mlx_kans quickstart: training, grid extension, symbolic discovery, KAT, & LUT baking."""
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
+from mlx import nn
 
 import mlx_kans
 from mlx_kans import KAN, KANConv2d, KATBlock
 
 
 def main():
-    info = mlx_kans.native.metal_device_info()
-    print(f"Running mlx_kans v{mlx_kans.__version__} on {info['device_name']} (SIMD={info['simd_width']})")
+    try:
+        info = mlx_kans.native.metal_device_info()
+        device_desc = f"{info['device_name']} (SIMD={info['simd_width']})"
+    except RuntimeError:
+        device_desc = "CPU (Metal unavailable)"
+    print(f"Running mlx_kans v{mlx_kans.__version__} on {device_desc}")
 
     # 1. Train B-Spline KAN on f(x, y) = sin(pi * x) + 0.5 * y^2 with coarse-to-fine grid refinement
     mx.random.seed(42)
@@ -28,7 +32,7 @@ def main():
 
     lg = nn.value_and_grad(model, loss_fn)
     for step in range(150):
-        loss, grads = lg(model, x, y)
+        _loss, grads = lg(model, x, y)
         opt.update(model, grads)
         mx.eval(model.parameters(), opt.state)
     print(f"Coarse grid (G=4) MSE: {float(mx.mean((model(x) - y) ** 2).item()):.6f}")
@@ -37,7 +41,7 @@ def main():
     model.extend_grid(new_grid_size=10, x=x)
     opt_fine = optim.AdamW(learning_rate=5e-3)
     for step in range(150):
-        loss, grads = lg(model, x, y)
+        _loss, grads = lg(model, x, y)
         opt_fine.update(model, grads)
         mx.eval(model.parameters(), opt_fine.state)
     mse_fine = float(mx.mean((model(x) - y) ** 2).item())

@@ -17,10 +17,10 @@ import math
 import time
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten
 import numpy as np
+from mlx import nn
+from mlx.utils import tree_flatten
 from rich.console import Console
 from rich.layout import Layout
 from rich.live import Live
@@ -82,7 +82,7 @@ def render_ascii_slice(x_grid: np.ndarray, y_true: np.ndarray, y_kan: np.ndarray
             val = float(ys[idx])
             if not math.isfinite(val):
                 continue
-            row = h - 1 - int(round((val - ymin) / span * (h - 1)))
+            row = h - 1 - round((val - ymin) / span * (h - 1))
             row = max(0, min(h - 1, row))
             canvas[row][col] = ch
             colors[row][col] = style
@@ -118,7 +118,10 @@ def main() -> None:
     if args.delay < 0.0 or not math.isfinite(args.delay):
         parser.error("--delay must be finite and >= 0")
 
-    info = mlx_kans.native.metal_device_info()
+    try:
+        info = mlx_kans.native.metal_device_info()
+    except RuntimeError:
+        info = {"device_name": "CPU (Metal unavailable)", "simd_width": 0}
     mx.random.seed(42)
     rng = np.random.default_rng(42)
 

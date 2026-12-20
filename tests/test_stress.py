@@ -5,17 +5,17 @@ import os
 import tempfile
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx import nn
 
 from mlx_kans import (
-    BSplineKANLayer,
+    KAN,
     BernsteinKANLayer,
+    BSplineKANLayer,
     ChebyKANLayer,
     GRKANLayer,
     HermiteKANLayer,
-    KAN,
     KANConv1d,
     KANConv2d,
     KANLinear,
@@ -38,7 +38,7 @@ def test_stress_bspline_k_and_G():
             x_np = np.random.default_rng(k * 100 + G).uniform(-1.2, 1.2, (9, 5)).astype(np.float32)
             x = mx.array(x_np)
             y_m = layer(x)
-            val, grads = nn.value_and_grad(layer, lambda m: m(x).sum())(layer)
+            val, grads = nn.value_and_grad(layer, lambda m, inp=x: m(inp).sum())(layer)
             mx.eval(y_m, val, grads)
             assert np.isfinite(np.asarray(y_m)).all()
             y_a = layer.forward_amx(x_np)
@@ -54,7 +54,7 @@ def test_stress_shapes_and_noncontiguous_inputs():
             x_nc_mx = mx.array(full_np)[..., ::2]
 
             y_m = layer(x_nc_mx)
-            _, g = nn.value_and_grad(layer, lambda m: m(x_nc_mx).sum())(layer)
+            _, g = nn.value_and_grad(layer, lambda m, inp=x_nc_mx: m(inp).sum())(layer)
             mx.eval(y_m, g)
             assert y_m.shape == (*b_shape, d_out)
             assert np.isfinite(np.asarray(y_m)).all()
@@ -70,7 +70,7 @@ def test_stress_mixed_precision_all_variants(dtype):
         layer = KANLinear(8, 12, variant=v, dtype=dtype)
         x = mx.random.uniform(-0.8, 0.8, shape=(8, 8)).astype(dtype)
         y = layer(x)
-        val, g = nn.value_and_grad(layer, lambda m: m(x).sum())(layer)
+        val, g = nn.value_and_grad(layer, lambda m, inp=x: m(inp).sum())(layer)
         mx.eval(y, val, g)
         assert y.dtype == dtype
         assert np.isfinite(np.asarray(y.astype(mx.float32))).all()
@@ -218,7 +218,7 @@ def test_stress_no_bias_no_base_and_fused_backends():
             x_np = np.random.default_rng(B).uniform(-0.8, 0.8, (B, 8)).astype(np.float32)
             x = mx.array(x_np)
             y = layer(x)
-            val, g = nn.value_and_grad(layer, lambda m: m(x).sum())(layer)
+            val, g = nn.value_and_grad(layer, lambda m, inp=x: m(inp).sum())(layer)
             mx.eval(y, val, g)
             ya = layer.forward_amx(x_np)
             np.testing.assert_allclose(ya, np.asarray(y), rtol=2e-4, atol=2e-4)
@@ -232,14 +232,15 @@ def test_stress_no_bias_no_base_and_fused_backends():
             if v in ("bspline", "fast", "faster", "relu", "cheby1", "fourier"):
                 lf = KANLinear(8, 10, variant=v, backend="fused", **kw)
                 yf = lf(x)
-                vf, gf = nn.value_and_grad(lf, lambda m: m(x).sum())(lf)
+                vf, gf = nn.value_and_grad(lf, lambda m, inp=x: m(inp).sum())(lf)
                 mx.eval(yf, vf, gf)
                 assert np.isfinite(np.asarray(yf)).all()
 
 
 def test_stress_learnable_rbf_and_bspline_grid_edge_cases():
     import mlx.optimizers as optim
-    from mlx_kans import FastKANLayer, FasterKANLayer
+
+    from mlx_kans import FasterKANLayer, FastKANLayer
 
     for cls in (FastKANLayer, FasterKANLayer):
         for per_in in (False, True):
@@ -249,7 +250,7 @@ def test_stress_learnable_rbf_and_bspline_grid_edge_cases():
                 x = mx.random.normal((B, 6))
                 tgt = mx.random.normal((B, 8))
                 c_before = np.asarray(layer.centers).copy()
-                lg = nn.value_and_grad(layer, lambda m: mx.mean((m(x) - tgt) ** 2))
+                lg = nn.value_and_grad(layer, lambda m, inp=x, t=tgt: mx.mean((m(inp) - t) ** 2))
                 for _ in range(3):
                     loss, g = lg(layer)
                     opt.update(layer, g)
@@ -279,9 +280,9 @@ def test_stress_mx_compile_and_norm_residual_amx():
         lg = nn.value_and_grad(m, lambda mod, a, b: mx.mean((mod(a) - b) ** 2))
         state = [m.state, opt.state]
 
-        def step(a, b):
-            loss, grads = lg(m, a, b)
-            opt.update(m, grads)
+        def step(a, b, _lg=lg, _m=m, _opt=opt):
+            loss, grads = _lg(_m, a, b)
+            _opt.update(_m, grads)
             return loss
 
         compiled_step = mx.compile(step, inputs=state, outputs=state)

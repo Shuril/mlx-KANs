@@ -117,7 +117,7 @@ def test_conv1d_compile_for_inference():
 
 
 def test_amx_backend_autograd_guard():
-    import mlx.nn as nn
+    from mlx import nn
 
     layer = BSplineKANLayer(4, 4, backend="amx")
     x = mx.random.normal((4, 4))

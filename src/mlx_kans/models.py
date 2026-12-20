@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, cast
+from collections.abc import Callable, Sequence
+from typing import Any, cast
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 from . import native
 from .layers import (
-    BSplineKANLayer,
     BakedLUTKANLayer,
+    BSplineKANLayer,
     KANLayerBase,
     KANLinear,
     _clone_norm,
@@ -29,7 +30,7 @@ class BakedKAN(nn.Module):
     def __init__(
         self,
         layers: Sequence[BakedLUTKANLayer],
-        norms: Sequence[Optional[nn.Module]],
+        norms: Sequence[nn.Module | None],
         residual: bool = False,
     ):
         super().__init__()
@@ -52,7 +53,7 @@ class BakedKAN(nn.Module):
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:
@@ -60,7 +61,7 @@ class BakedKAN(nn.Module):
         self.freeze(recurse=True)
         return self
 
-    def __call__(self, x: Union[mx.array, np.ndarray]) -> Union[mx.array, np.ndarray]:
+    def __call__(self, x: mx.array | np.ndarray) -> mx.array | np.ndarray:
         if isinstance(x, np.ndarray) and all(getattr(layer, "backend", None) == "amx" for layer in self.layers):
             return self.forward_amx(x)
         cur: mx.array = _ensure_mx(x)
@@ -76,7 +77,7 @@ class BakedKAN(nn.Module):
                 cur = y
         return cur
 
-    def forward_amx(self, x: "np.ndarray | mx.array") -> "np.ndarray":
+    def forward_amx(self, x: np.ndarray | mx.array) -> np.ndarray:
         """Run compiled multi-layer LUT model end-to-end via ARM64 NEON."""
         h = native._fast_f32_np(x)
         for i, layer in enumerate(self.layers):
@@ -108,8 +109,8 @@ class KAN(nn.Module):
     def __init__(
         self,
         widths: Sequence[int],
-        variant: Union[str, Sequence[str]] = "bspline",
-        norm: Optional[str] = None,
+        variant: str | Sequence[str] = "bspline",
+        norm: str | None = None,
         residual: bool = False,
         dropout: float = 0.0,
         **layer_kwargs,
@@ -134,8 +135,8 @@ class KAN(nn.Module):
             if len(variants) != num_layers:
                 raise ValueError("variant sequence length must match len(widths) - 1.")
 
-        self.layers: List[KANLayerBase] = []
-        self.norms: List[Optional[nn.Module]] = []
+        self.layers: list[KANLayerBase] = []
+        self.norms: list[nn.Module | None] = []
         norm_dtype = layer_kwargs.get("dtype", mx.float32)
         for i in range(num_layers):
             d_in, d_out = self.widths[i], self.widths[i + 1]
@@ -146,16 +147,14 @@ class KAN(nn.Module):
                 ln = nn.LayerNorm(d_in)
                 ln.set_dtype(norm_dtype)
                 self.norms.append(ln)
-            elif norm.lower() == "rmsnorm":
+            else:
                 rn = nn.RMSNorm(d_in)
                 rn.set_dtype(norm_dtype)
                 self.norms.append(rn)
-            else:
-                raise ValueError(f"Unknown norm '{norm}'. Use None, 'layernorm', or 'rmsnorm'.")
 
         self.drop = nn.Dropout(dropout) if dropout > 0.0 else None
 
-    def __call__(self, x: Union[mx.array, np.ndarray]) -> Union[mx.array, np.ndarray]:
+    def __call__(self, x: mx.array | np.ndarray) -> mx.array | np.ndarray:
         was_np = isinstance(x, np.ndarray)
         all_amx = all(getattr(layer, "backend", None) == "amx" for layer in self.layers)
         if was_np and all_amx and (self.drop is None or not self.training):
@@ -186,7 +185,7 @@ class KAN(nn.Module):
 
     def update_grid(
         self,
-        x: Union[mx.array, np.ndarray],
+        x: mx.array | np.ndarray,
         grid_eps: float = 0.02,
         margin: float = 0.01,
         ridge_lambda: float = 1e-5,
@@ -206,14 +205,14 @@ class KAN(nn.Module):
     def extend_grid(
         self,
         new_grid_size: int,
-        x: Optional[Union[mx.array, np.ndarray]] = None,
+        x: mx.array | np.ndarray | None = None,
         grid_eps: float = 0.02,
         margin: float = 0.01,
         ridge_lambda: float = 1e-5,
     ) -> None:
         """Coarse-to-fine grid refinement across all BSplineKANLayer layers."""
         if isinstance(new_grid_size, bool) or not isinstance(new_grid_size, int):
-            raise ValueError(f"new_grid_size must be an int, got {type(new_grid_size).__name__}.")
+            raise ValueError(f"new_grid_size must be an int, got {type(new_grid_size).__name__}.")  # noqa: TRY004
         if not (
             math.isfinite(float(grid_eps))
             and math.isfinite(float(margin))
@@ -256,10 +255,10 @@ class KAN(nn.Module):
 
     def symbolic_summary(
         self,
-        x_range: Tuple[float, float] = (-2.0, 2.0),
+        x_range: tuple[float, float] = (-2.0, 2.0),
         n_samples: int = 200,
         top_k: int = 1,
-    ) -> List[Dict[Tuple[int, int], List[Dict[str, Any]]]]:
+    ) -> list[dict[tuple[int, int], list[dict[str, Any]]]]:
         """Run C symbolic regression across every edge of every layer."""
         lo, hi = float(x_range[0]), float(x_range[1])
         if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
@@ -276,7 +275,7 @@ class KAN(nn.Module):
             edges = layer.eval_edge_grid(t).astype(mx.float32)
             mx.eval(edges)
             edges_np = np.asarray(edges, dtype=np.float32)
-            layer_fits: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+            layer_fits: dict[tuple[int, int], list[dict[str, Any]]] = {}
             for i in range(layer.in_features):
                 for o in range(layer.out_features):
                     y_edge = np.ascontiguousarray(edges_np[i, :, o], dtype=np.float32)
@@ -284,7 +283,7 @@ class KAN(nn.Module):
             summary.append(layer_fits)
         return summary
 
-    def forward_amx(self, x: "np.ndarray | mx.array") -> "np.ndarray":
+    def forward_amx(self, x: np.ndarray | mx.array) -> np.ndarray:
         """Run full multi-layer KAN end-to-end on Apple Silicon AMX + NEON."""
         h = native._fast_f32_np(x)
         for i, layer in enumerate(self.layers):
@@ -305,19 +304,21 @@ class KAN(nn.Module):
     def compile_for_inference(
         self,
         lut_size: int = 256,
-        x_range: Tuple[float, float] = (-3.0, 3.0),
-        calibration_x: Optional[mx.array] = None,
+        x_range: tuple[float, float] = (-3.0, 3.0),
+        calibration_x: mx.array | None = None,
         margin: float = 0.25,
         interp: str = "linear",
-        dtype: Optional[mx.Dtype] = None,
-        backend: Optional[str] = None,
+        dtype: mx.Dtype | None = None,
+        backend: str | None = None,
     ) -> BakedKAN:
         """Compile the entire multi-layer KAN into an O(1)-per-edge Metal or NEON/AMX LUT model.
 
         If `calibration_x` is provided, calibrates each layer's exact LUT [x_min, x_max]
         range automatically from the layer's activation distribution.
         """
-        if int(lut_size) < 2:
+        if isinstance(lut_size, bool) or not isinstance(lut_size, int):
+            raise ValueError(f"lut_size must be an int, got {type(lut_size).__name__}.")  # noqa: TRY004
+        if lut_size < 2:
             raise ValueError(f"lut_size must be >= 2, got {lut_size}.")
         if not (math.isfinite(float(margin)) and float(margin) >= 0.0):
             raise ValueError(f"margin must be finite and >= 0, got {margin}.")
@@ -333,8 +334,8 @@ class KAN(nn.Module):
                 raise ValueError(
                     f"calibration_x last dim must match input width {self.widths[0]}, got shape {calibration_x.shape}."
                 )
-        baked_layers: List[BakedLUTKANLayer] = []
-        cloned_norms: List[Optional[nn.Module]] = []
+        baked_layers: list[BakedLUTKANLayer] = []
+        cloned_norms: list[nn.Module | None] = []
         h = calibration_x
         for i, layer in enumerate(self.layers):
             layer_dtype = dtype if dtype is not None else _infer_layer_dtype(layer)
@@ -379,13 +380,13 @@ class KAN(nn.Module):
             cloned_norms.append(_clone_norm(self.norms[i], dtype=layer_dtype))
         return BakedKAN(baked_layers, cloned_norms, residual=self.residual)
 
-    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+    def set_dtype(self, dtype: mx.Dtype, predicate: Callable[[Any], bool] | None = None) -> None:
         """Cast model parameters to `dtype`, preserving float32 spline knot grids."""
         _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:

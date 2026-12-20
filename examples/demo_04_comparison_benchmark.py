@@ -25,16 +25,17 @@ import time
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 import torch
+from mlx import nn
 
 import mlx_kans
-from mlx_kans import BSplineKANLayer, KAN
+from mlx_kans import KAN, BSplineKANLayer
 
 OUT_DIR = Path(__file__).resolve().parent / "outputs"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -65,7 +66,14 @@ def setup_dark_style() -> None:
 def naive_bspline_fwd(x, grid, w_spl, w_base, bias, k=3):
     x3 = x[:, :, None]
     g = grid[None, :, :]
+    x_left = g[:, :, k : k + 1]
+    x_right = g[:, :, -k - 1 : -k]
+    in_dom = (x3 >= x_left) & (x3 <= x_right)
     bases = ((x3 >= g[:, :, :-1]) & (x3 < g[:, :, 1:])).astype(x.dtype)
+    right_mask = (x3 == x_right) & (bases.sum(axis=-1, keepdims=True) == 0)
+    is_last = mx.arange(g.shape[-1] - 1)[None, None, :] == (g.shape[-1] - k - 2)
+    bases = mx.where(is_last & right_mask, mx.ones_like(bases), bases)
+    bases = mx.where(in_dom, bases, mx.zeros_like(bases))
     for deg in range(1, k + 1):
         num1 = x3 - g[:, :, :-(deg + 1)]
         den1 = g[:, :, deg:-1] - g[:, :, :-(deg + 1)]
@@ -124,36 +132,36 @@ def run_layer_benchmarks(Din: int = 64, Dout: int = 64, G: int = 8, k: int = 3) 
         bs = BSplineKANLayer(Din, Dout, grid_size=G, spline_order=k)
         mx.eval(bs.parameters())
         g_bs = mx.value_and_grad(
-            lambda x_, w, wb, b: mlx_kans.kernels.bspline_kan(x_, bs.grid, w, wb, b, k=k).sum(),
+            lambda x_, w, wb, b, g=bs.grid: mlx_kans.kernels.bspline_kan(x_, g, w, wb, b, k=k).sum(),
             argnums=(0, 1, 2, 3),
         )
-        t_fwd = bench_mlx(lambda: bs(x_mx))
-        t_fb = bench_mlx(lambda: g_bs(x_mx, bs.w_spl, bs.w_base, bs.bias))
+        t_fwd = bench_mlx(lambda m=bs, inp=x_mx: m(inp))
+        t_fb = bench_mlx(lambda fn=g_bs, m=bs, inp=x_mx: fn(inp, m.w_spl, m.w_base, m.bias))
 
         # 2. mlx-KANs BakedLUT (fp32 & fp16)
         lut32 = bs.bake_lut(lut_size=256, x_range=(-3.0, 3.0), interp="linear", dtype=mx.float32)
         lut16 = bs.bake_lut(lut_size=256, x_range=(-3.0, 3.0), interp="linear", dtype=mx.float16)
         mx.eval(lut32.parameters(), lut16.parameters())
-        t_lut32 = bench_mlx(lambda: lut32(x_mx))
-        t_lut16 = bench_mlx(lambda: lut16(x_mx16))
+        t_lut32 = bench_mlx(lambda m=lut32, inp=x_mx: m(inp))
+        t_lut16 = bench_mlx(lambda m=lut16, inp=x_mx16: m(inp))
 
         # 3. mlx-KANs CPU / AMX
-        t_amx = bench_cpu(lambda: bs.forward_amx(x_np))
+        t_amx = bench_cpu(lambda m=bs, inp=x_np: m.forward_amx(inp))
 
         # 4. Naive pure-MLX B-Spline
         g_naive = mx.value_and_grad(
-            lambda x_, w, wb, b: naive_bspline_fwd(x_, bs.grid, w, wb, b, k).sum(),
+            lambda x_, w, wb, b, g=bs.grid: naive_bspline_fwd(x_, g, w, wb, b, k).sum(),
             argnums=(0, 1, 2, 3),
         )
-        t_naive_fwd = bench_mlx(lambda: naive_bspline_fwd(x_mx, bs.grid, bs.w_spl, bs.w_base, bs.bias, k))
-        t_naive_fb = bench_mlx(lambda: g_naive(x_mx, bs.w_spl, bs.w_base, bs.bias))
+        t_naive_fwd = bench_mlx(lambda m=bs, inp=x_mx: naive_bspline_fwd(inp, m.grid, m.w_spl, m.w_base, m.bias, k))
+        t_naive_fb = bench_mlx(lambda fn=g_naive, m=bs, inp=x_mx: fn(inp, m.w_spl, m.w_base, m.bias))
 
         # 5. MLX Linear+SiLU (MLP baseline)
         mlp = nn.Linear(Din, Dout)
         mx.eval(mlp.parameters())
         g_mlp = nn.value_and_grad(mlp, lambda m, a: nn.silu(m(a)).sum())
-        t_mlp_fwd = bench_mlx(lambda: nn.silu(mlp(x_mx)))
-        t_mlp_fb = bench_mlx(lambda: g_mlp(mlp, x_mx))
+        t_mlp_fwd = bench_mlx(lambda m=mlp, inp=x_mx: nn.silu(m(inp)))
+        t_mlp_fb = bench_mlx(lambda fn=g_mlp, m=mlp, inp=x_mx: fn(m, inp))
 
         # 6. efficient-kan (CPU & MPS)
         torch_devs = ("cpu", "mps") if torch.backends.mps.is_available() else ("cpu",)
@@ -162,11 +170,11 @@ def run_layer_benchmarks(Din: int = 64, Dout: int = 64, G: int = 8, k: int = 3) 
             m_eff = EffKANLinear(Din, Dout, grid_size=G, spline_order=k).to(dev)
             xt = torch.from_numpy(x_np).to(dev)
             with torch.no_grad():
-                tf = bench_torch(lambda: m_eff(xt), dev)
+                tf = bench_torch(lambda m=m_eff, inp=xt: m(inp), dev)
 
-            def eff_fb():
-                m_eff.zero_grad(set_to_none=True)
-                y = m_eff(xt).sum()
+            def eff_fb(m=m_eff, inp=xt):
+                m.zero_grad(set_to_none=True)
+                y = m(inp).sum()
                 y.backward()
 
             tfb = bench_torch(eff_fb, dev)
@@ -187,11 +195,11 @@ def run_layer_benchmarks(Din: int = 64, Dout: int = 64, G: int = 8, k: int = 3) 
             xt = torch.from_numpy(x_np).to(dev)
             iters_pk = 8 if B == 128 else 15
             with torch.no_grad():
-                tf = bench_torch(lambda: m_pk(xt), dev, warmup=2, iters=iters_pk)
+                tf = bench_torch(lambda m=m_pk, inp=xt: m(inp), dev, warmup=2, iters=iters_pk)
 
-            def pk_fb():
-                m_pk.zero_grad(set_to_none=True)
-                y = m_pk(xt).sum()
+            def pk_fb(m=m_pk, inp=xt):
+                m.zero_grad(set_to_none=True)
+                y = m(inp).sum()
                 y.backward()
 
             tfb = bench_torch(pk_fb, dev, warmup=2, iters=iters_pk)
@@ -411,8 +419,12 @@ def plot_comparison(layer_res: dict, e2e_res: list[dict], device_name: str) -> P
 
 
 def main() -> None:
-    info = mlx_kans.native.metal_device_info()
-    print(f"mlx-KANs v{mlx_kans.__version__} | {info['device_name']} | PyTorch {torch.__version__} (MPS={torch.backends.mps.is_available()})")
+    try:
+        info = mlx_kans.native.metal_device_info()
+        device_label = info["device_name"]
+    except RuntimeError:
+        device_label = "CPU (Metal unavailable)"
+    print(f"mlx-KANs v{mlx_kans.__version__} | {device_label} | PyTorch {torch.__version__} (MPS={torch.backends.mps.is_available()})")
 
     print("\n[1/2] Замер слоёв (Din=64, Dout=64, G=8, k=3)...")
     layer_res = run_layer_benchmarks(Din=64, Dout=64, G=8, k=3)
@@ -450,9 +462,9 @@ def main() -> None:
 
     json_path = OUT_DIR / "benchmark_results.json"
     with open(json_path, "w", encoding="utf-8") as f:
-        json.dump({"device": info["device_name"], "layer": layer_res, "e2e": e2e_res}, f, indent=2, ensure_ascii=False)
+        json.dump({"device": device_label, "layer": layer_res, "e2e": e2e_res}, f, indent=2, ensure_ascii=False)
 
-    plot_path = plot_comparison(layer_res, e2e_res, info["device_name"])
+    plot_path = plot_comparison(layer_res, e2e_res, device_label)
     print(f"\nСохранены результаты:\n  - График: {plot_path}\n  - JSON  : {json_path}")
 
 

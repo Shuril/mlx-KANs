@@ -28,7 +28,7 @@ import torch.nn as tnn
 import torch.nn.functional as F
 
 import mlx_kans
-from mlx_kans import BSplineKANLayer, KAN
+from mlx_kans import KAN, BSplineKANLayer
 
 OUT_JSON = Path(__file__).resolve().parent / "results.json"
 
@@ -240,8 +240,8 @@ def exp3_amx_crossover():
         for B in batches:
             x = mx.random.normal((B, D))
             mx.eval(x)
-            t_metal = time_mlx(lambda: layer(x), warmup=10, iters=40)
-            t_amx = time_mlx(lambda: layer.forward_amx(x), warmup=10, iters=40)
+            t_metal = time_mlx(lambda m=layer, inp=x: m(inp), warmup=10, iters=40)
+            t_amx = time_mlx(lambda m=layer, inp=x: m.forward_amx(inp), warmup=10, iters=40)
             grid[str(D)][str(B)] = {
                 "metal_ms": round(t_metal, 3),
                 "amx_ms": round(t_amx, 3),
@@ -288,7 +288,7 @@ def exp4_lut_ablation():
                 mx.eval(lut_b.parameters())
                 x_b = x_bench.astype(dt)
                 mx.eval(x_b)
-                lat_ms = round(time_mlx(lambda: lut_b(x_b), 10, 40), 3)
+                lat_ms = round(time_mlx(lambda m=lut_b, inp=x_b: m(inp), 10, 40), 3)
                 rows.append({
                     "L": L,
                     "interp": interp,
@@ -356,10 +356,10 @@ def exp5_feynman_benchmarks():
         results[ds_name] = {}
 
         configs = [
-            ("BSplineKAN_ext", lambda: KAN([in_d, 8, 1], variant="bspline", grid_size=4, spline_order=3)),
-            ("ChebyKAN",       lambda: KAN([in_d, 8, 1], variant="cheby1", degree=6)),
-            ("FastKAN",        lambda: KAN([in_d, 8, 1], variant="fast", num_grids=8)),
-            ("MLP",            lambda: SimpleMLP(in_d, 32, 1)),
+            ("BSplineKAN_ext", lambda d=in_d: KAN([d, 8, 1], variant="bspline", grid_size=4, spline_order=3)),
+            ("ChebyKAN",       lambda d=in_d: KAN([d, 8, 1], variant="cheby1", degree=6)),
+            ("FastKAN",        lambda d=in_d: KAN([d, 8, 1], variant="fast", num_grids=8)),
+            ("MLP",            lambda d=in_d: SimpleMLP(d, 32, 1)),
         ]
         for mname, ctor in configs:
             mx.random.seed(42)

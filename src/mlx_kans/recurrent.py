@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional, Tuple, Union
+from collections.abc import Callable
+from typing import Any
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
 from .layers import (
     KANLinear,
@@ -34,7 +35,7 @@ class KANGRUCell(nn.Module):
         self.gate_zr = KANLinear(cat_dim, 2 * hidden_size, variant=variant, **kan_kwargs)
         self.cand_n = KANLinear(cat_dim, hidden_size, variant=variant, **kan_kwargs)
 
-    def __call__(self, x: mx.array, h: Optional[mx.array] = None) -> mx.array:
+    def __call__(self, x: mx.array, h: mx.array | None = None) -> mx.array:
         x = _ensure_mx(x)
         if x.ndim < 1 or x.shape[-1] != self.input_size:
             raise ValueError(f"KANGRUCell expects [..., {self.input_size}], got shape {x.shape}.")
@@ -56,12 +57,12 @@ class KANGRUCell(nn.Module):
         n = mx.tanh(self.cand_n(mx.concatenate([x, r * h], axis=-1)))
         return (1.0 - z) * n + z * h
 
-    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+    def set_dtype(self, dtype: mx.Dtype, predicate: Callable[[Any], bool] | None = None) -> None:
         _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:
@@ -84,8 +85,8 @@ class KANGRU(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        h0: Optional[mx.array] = None,
-    ) -> Tuple[mx.array, mx.array]:
+        h0: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
         x = _ensure_mx(x)
         if x.ndim != 3 or x.shape[-1] != self.cell.input_size:
             raise ValueError(f"KANGRU expects [B, T, {self.cell.input_size}], got shape {x.shape}.")
@@ -112,12 +113,12 @@ class KANGRU(nn.Module):
             outputs.append(h)
         return mx.stack(outputs, axis=1), h
 
-    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+    def set_dtype(self, dtype: mx.Dtype, predicate: Callable[[Any], bool] | None = None) -> None:
         _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:

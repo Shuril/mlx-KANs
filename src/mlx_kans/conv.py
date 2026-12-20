@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional, Tuple, Union
+from collections.abc import Callable
+from typing import Any
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
 from .kernels import im2col_1d, im2col_2d
 from .layers import (
@@ -20,13 +21,13 @@ from .layers import (
 
 def _require_int(v: int, name: str) -> int:
     if isinstance(v, bool) or not isinstance(v, int):
-        raise ValueError(f"{name} must be an int, got {type(v).__name__}.")
+        raise ValueError(f"{name} must be an int, got {type(v).__name__}.")  # noqa: TRY004
     return int(v)
 
 
-def _pair(v: Union[int, Tuple[int, int]], name: str = "arg") -> Tuple[int, int]:
+def _pair(v: int | tuple[int, int], name: str = "arg") -> tuple[int, int]:
     if isinstance(v, bool):
-        raise ValueError(f"{name} must be an int or 2-tuple of ints, got bool.")
+        raise ValueError(f"{name} must be an int or 2-tuple of ints, got bool.")  # noqa: TRY004
     if isinstance(v, int):
         return (v, v)
     if isinstance(v, (tuple, list)) and len(v) == 2:
@@ -36,10 +37,10 @@ def _pair(v: Union[int, Tuple[int, int]], name: str = "arg") -> Tuple[int, int]:
 
 def _im2col_2d_mlx(
     x: mx.array,
-    kernel_size: Tuple[int, int],
-    stride: Tuple[int, int],
-    padding: Tuple[int, int],
-    dilation: Tuple[int, int],
+    kernel_size: tuple[int, int],
+    stride: tuple[int, int],
+    padding: tuple[int, int],
+    dilation: tuple[int, int],
 ) -> mx.array:
     """Pure-MLX NHWC 2D im2col fallback for AMX/CPU execution."""
     N, H, W, C = x.shape
@@ -97,10 +98,10 @@ class KANConv2d(nn.Module):
         self,
         in_channels: int,
         out_channels: int,
-        kernel_size: Union[int, Tuple[int, int]] = 3,
-        stride: Union[int, Tuple[int, int]] = 1,
-        padding: Union[int, Tuple[int, int]] = 0,
-        dilation: Union[int, Tuple[int, int]] = 1,
+        kernel_size: int | tuple[int, int] = 3,
+        stride: int | tuple[int, int] = 1,
+        padding: int | tuple[int, int] = 0,
+        dilation: int | tuple[int, int] = 1,
         variant: str = "fast",
         **kan_kwargs,
     ):
@@ -118,7 +119,7 @@ class KANConv2d(nn.Module):
         self.variant = variant
 
         patch_dim = self.kernel_size[0] * self.kernel_size[1] * self.in_channels
-        self.kan: Union[KANLayerBase, BakedLUTKANLayer] = KANLinear(
+        self.kan: KANLayerBase | BakedLUTKANLayer = KANLinear(
             patch_dim, out_channels, variant=variant, **kan_kwargs
         )
 
@@ -147,12 +148,12 @@ class KANConv2d(nn.Module):
         out = _ensure_mx(self.kan(cols))
         return out.reshape(N, H_out, W_out, self.out_channels)
 
-    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+    def set_dtype(self, dtype: mx.Dtype, predicate: Callable[[Any], bool] | None = None) -> None:
         _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:
@@ -161,14 +162,14 @@ class KANConv2d(nn.Module):
     def compile_for_inference(
         self,
         lut_size: int = 256,
-        x_range: Tuple[float, float] = (-3.0, 3.0),
+        x_range: tuple[float, float] = (-3.0, 3.0),
         interp: str = "linear",
-        dtype: Optional[mx.Dtype] = None,
-        backend: Optional[str] = None,
-    ) -> "KANConv2d":
+        dtype: mx.Dtype | None = None,
+        backend: str | None = None,
+    ) -> KANConv2d:
         """Replace inner KAN layer with a baked LUT layer for inference."""
         if isinstance(self.kan, BakedLUTKANLayer):
-            raise RuntimeError("KANConv2d is already compiled for inference.")
+            raise RuntimeError("KANConv2d is already compiled for inference.")  # noqa: TRY004
         compiled = KANConv2d.__new__(KANConv2d)
         nn.Module.__init__(compiled)
         compiled.in_channels = self.in_channels
@@ -212,7 +213,7 @@ class KANConv1d(nn.Module):
         self.variant = variant
 
         patch_dim = self.kernel_size * self.in_channels
-        self.kan: Union[KANLayerBase, BakedLUTKANLayer] = KANLinear(
+        self.kan: KANLayerBase | BakedLUTKANLayer = KANLinear(
             patch_dim, out_channels, variant=variant, **kan_kwargs
         )
 
@@ -235,12 +236,12 @@ class KANConv1d(nn.Module):
         out = _ensure_mx(self.kan(cols))
         return out.reshape(N, L_out, self.out_channels)
 
-    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+    def set_dtype(self, dtype: mx.Dtype, predicate: Callable[[Any], bool] | None = None) -> None:
         _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:
@@ -249,14 +250,14 @@ class KANConv1d(nn.Module):
     def compile_for_inference(
         self,
         lut_size: int = 256,
-        x_range: Tuple[float, float] = (-3.0, 3.0),
+        x_range: tuple[float, float] = (-3.0, 3.0),
         interp: str = "linear",
-        dtype: Optional[mx.Dtype] = None,
-        backend: Optional[str] = None,
-    ) -> "KANConv1d":
+        dtype: mx.Dtype | None = None,
+        backend: str | None = None,
+    ) -> KANConv1d:
         """Replace inner KAN layer with a baked LUT layer for inference."""
         if isinstance(self.kan, BakedLUTKANLayer):
-            raise RuntimeError("KANConv1d is already compiled for inference.")
+            raise RuntimeError("KANConv1d is already compiled for inference.")  # noqa: TRY004
         compiled = KANConv1d.__new__(KANConv1d)
         nn.Module.__init__(compiled)
         compiled.in_channels = self.in_channels

@@ -17,13 +17,14 @@ import time
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten
 import numpy as np
+from mlx import nn
+from mlx.utils import tree_flatten
 
 import mlx_kans
 from mlx_kans import KAN
@@ -92,8 +93,7 @@ def train_variant(
     mx.random.seed(42)
     widths = [1, 12, 1]
     if variant == "rational":
-        # GRKANLayer требует делимости in_features на num_groups
-        widths = [1, 16, 1]
+        # Ширина 16 кратна num_groups=4
         model = nn.Sequential(
             mlx_kans.FastKANLayer(1, 16, num_grids=8),
             mlx_kans.GRKANLayer(16, 16, num_groups=4),
@@ -168,7 +168,7 @@ def plot_basis_gallery(x_eval_np: np.ndarray, y_true_np: np.ndarray, results: li
             fontsize=8.5,
             family="monospace",
             color=TEXT,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor=BG, edgecolor=color, alpha=0.88, lw=0.9),
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": BG, "edgecolor": color, "alpha": 0.88, "lw": 0.9},
         )
         if idx >= 6:
             ax.set_xlabel("x")
@@ -254,8 +254,12 @@ def plot_learned_edges() -> Path:
 
 
 def main() -> None:
-    info = mlx_kans.native.metal_device_info()
-    print(f"mlx-KANs v{mlx_kans.__version__} | {info['device_name']} (SIMD={info['simd_width']})")
+    try:
+        info = mlx_kans.native.metal_device_info()
+        device_desc = f"{info['device_name']} (SIMD={info['simd_width']})"
+    except RuntimeError:
+        device_desc = "CPU (Metal unavailable)"
+    print(f"mlx-KANs v{mlx_kans.__version__} | {device_desc}")
 
     rng = np.random.default_rng(42)
     x_train_np = np.sort(rng.uniform(-1.0, 1.0, size=(300, 1)).astype(np.float32), axis=0)
@@ -268,15 +272,15 @@ def main() -> None:
     x_eval = mx.array(x_eval_np[:, None])
 
     specs = [
-        ("BSplineKAN (G=10, k=3)", "bspline", dict(grid_size=10, spline_order=3)),
-        ("FastKAN (Gaussian RBF)", "fast", dict(num_grids=12)),
-        ("FasterKAN (RSWAF sech²)", "faster", dict(num_grids=12)),
-        ("ReLU-KAN (G=10, k=3)", "relu", dict(grid_size=10, k=3)),
-        ("ChebyKAN (deg=10)", "cheby1", dict(degree=10)),
-        ("LegendreKAN (deg=10)", "legendre", dict(degree=10)),
-        ("FourierKAN (G=8)", "fourier", dict(grid_size=8)),
-        ("WavKAN (Morlet)", "wav", dict(wavelet="morlet")),
-        ("GR-KAN / KAT (Padé 5/4)", "rational", dict()),
+        ("BSplineKAN (G=10, k=3)", "bspline", {"grid_size": 10, "spline_order": 3}),
+        ("FastKAN (Gaussian RBF)", "fast", {"num_grids": 12}),
+        ("FasterKAN (RSWAF sech²)", "faster", {"num_grids": 12}),
+        ("ReLU-KAN (G=10, k=3)", "relu", {"grid_size": 10, "k": 3}),
+        ("ChebyKAN (deg=10)", "cheby1", {"degree": 10}),
+        ("LegendreKAN (deg=10)", "legendre", {"degree": 10}),
+        ("FourierKAN (G=8)", "fourier", {"grid_size": 8}),
+        ("WavKAN (Morlet)", "wav", {"wavelet": "morlet"}),
+        ("GR-KAN / KAT (Padé 5/4)", "rational", {}),
     ]
 
     results = []

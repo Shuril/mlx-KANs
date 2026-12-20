@@ -6,9 +6,9 @@ import gc
 import threading
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx import nn
 
 import mlx_kans
 from mlx_kans import _mlx_kans_c, kernels, native
@@ -144,7 +144,7 @@ class TestCBindingSafety:
                 for _ in range(5):
                     out = layer.forward_amx(x)
                     assert np.allclose(out, ref, atol=1e-5)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
         threads = [threading.Thread(target=worker) for _ in range(12)]
@@ -460,7 +460,7 @@ class TestPythonBugsAndValidation:
             for bk in ("gemm", "fused"):
                 layer.backend = bk
                 ym = layer(x_h)
-                gm = mx.grad(lambda a: layer(a).sum())(x_h)
+                gm = mx.grad(lambda a, m=layer: m(a).sum())(x_h)
                 mx.eval(ym, gm)
                 assert np.isfinite(np.asarray(ym)).all()
                 assert np.isfinite(np.asarray(gm)).all()
@@ -732,8 +732,14 @@ class TestPythonBugsAndValidation:
             wb = mx.array(rng.normal(0, 0.2, (Din, Dout)).astype(np.float32))
             bi = mx.array(rng.normal(0, 0.1, (Dout,)).astype(np.float32))
             vb = mx.array(rng.normal(0, 1.0, (100, Dout)).astype(np.float32))
-            gf = mx.grad(lambda x_, w_, wb_, b_: mx.sum(kernels.bspline_kan(x_, grid, w_, wb_, b_, k=k, backend="fused") * vb), argnums=(0, 1, 2, 3))(xb, ws, wb, bi)
-            gg = mx.grad(lambda x_, w_, wb_, b_: mx.sum(kernels.bspline_kan(x_, grid, w_, wb_, b_, k=k, backend="gemm") * vb), argnums=(0, 1, 2, 3))(xb, ws, wb, bi)
+            gf = mx.grad(
+                lambda x_, w_, wb_, b_, g=grid, deg=k, v=vb: mx.sum(kernels.bspline_kan(x_, g, w_, wb_, b_, k=deg, backend="fused") * v),
+                argnums=(0, 1, 2, 3),
+            )(xb, ws, wb, bi)
+            gg = mx.grad(
+                lambda x_, w_, wb_, b_, g=grid, deg=k, v=vb: mx.sum(kernels.bspline_kan(x_, g, w_, wb_, b_, k=deg, backend="gemm") * v),
+                argnums=(0, 1, 2, 3),
+            )(xb, ws, wb, bi)
             mx.eval(*gf, *gg)
             for a_g, r_g in zip(gf, gg):
                 np.testing.assert_allclose(np.asarray(a_g), np.asarray(r_g), rtol=2e-3, atol=2e-3)
@@ -821,7 +827,7 @@ class TestPythonBugsAndValidation:
             for act in ("silu", "gelu", "tanh", "relu", "identity"):
                 wl = mlx_kans.WavKANLayer(5, 6, wavelet=wav, base_activation=act, use_bias=True)
                 v = mx.array(rng.standard_normal((4, 6)).astype(np.float32))
-                g = nn.value_and_grad(wl, lambda m: mx.sum(m(x) * v))(wl)[1]
+                g = nn.value_and_grad(wl, lambda m, c=v: mx.sum(m(x) * c))(wl)[1]
                 mx.eval(g)
                 # Verify analytical w_base grad == act(x).T @ v
                 act_fn = {

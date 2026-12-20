@@ -321,6 +321,7 @@ static mlx_kans_status_t get_metal_context(
     return MLX_KANS_OK;
 }
 
+/* metal_dir is reserved and ignored (standalone Metal kernels are embedded) for ABI compatibility. */
 mlx_kans_status_t mlx_kans_metal_init(const char* metal_dir) {
     (void)metal_dir;
     return ensure_metal_initialized();

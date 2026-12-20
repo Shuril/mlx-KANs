@@ -2,10 +2,9 @@
 
 import mlx.core as mx
 import numpy as np
-import pytest
 
 from mlx_kans import BSplineKANLayer, ChebyKANLayer, native
-from mlx_kans.kernels import baked_lut_kan, bspline_basis
+from mlx_kans.kernels import bspline_basis
 
 
 def test_metal_device_info():

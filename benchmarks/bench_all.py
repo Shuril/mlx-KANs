@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
+
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
 import mlx_kans
 from mlx_kans import (
@@ -36,7 +37,14 @@ def naive_bspline_fwd(x, grid, w_spl, w_base, bias, k=3):
     # grid: [Din, G+2k+1], x: [B, Din]
     x3 = x[:, :, None]
     g = grid[None, :, :]
+    x_left = g[:, :, k : k + 1]
+    x_right = g[:, :, -k - 1 : -k]
+    in_dom = (x3 >= x_left) & (x3 <= x_right)
     bases = ((x3 >= g[:, :, :-1]) & (x3 < g[:, :, 1:])).astype(x.dtype)
+    right_mask = (x3 == x_right) & (bases.sum(axis=-1, keepdims=True) == 0)
+    is_last = mx.arange(g.shape[-1] - 1)[None, None, :] == (g.shape[-1] - k - 2)
+    bases = mx.where(is_last & right_mask, mx.ones_like(bases), bases)
+    bases = mx.where(in_dom, bases, mx.zeros_like(bases))
     for deg in range(1, k + 1):
         num1 = x3 - g[:, :, :-(deg + 1)]
         den1 = g[:, :, deg:-1] - g[:, :, :-(deg + 1)]
@@ -233,7 +241,10 @@ def run_suite(B: int, Din: int, Dout: int):
 
 
 if __name__ == "__main__":
-    info = mlx_kans.native.metal_device_info()
-    print(f"Device: {info['device_name']} | Unified Memory: {info['has_unified_memory']} | SIMD: {info['simd_width']}")
+    try:
+        info = mlx_kans.native.metal_device_info()
+        print(f"Device: {info['device_name']} | Unified Memory: {info['has_unified_memory']} | SIMD: {info['simd_width']}")
+    except RuntimeError:
+        print("Device: CPU (Metal unavailable)")
     run_suite(B=16, Din=128, Dout=128)
     run_suite(B=128, Din=256, Dout=256)

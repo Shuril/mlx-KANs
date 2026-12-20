@@ -63,7 +63,7 @@ mlx_kans_status_t mlx_kans_validate_bspline_grid(
  * @param B        Batch size
  * @param D_in     Input feature count
  * @param G        Grid intervals
- * @param k        Spline degree (1..7, fast path for 1, 2, 3)
+ * @param k        Spline degree (1..15, fast path for 1, 2, 3)
  */
 mlx_kans_status_t mlx_kans_bspline_basis_cpu(
     const float* x,
@@ -184,7 +184,10 @@ typedef struct {
     uint32_t simd_width;
 } mlx_kans_metal_device_info_t;
 
-/** Initialize Metal runtime with optional directory containing .metal files. */
+/**
+ * Initialize the standalone Metal runtime.
+ * @param metal_dir Reserved and ignored (standalone Metal kernels are embedded); kept for ABI compatibility.
+ */
 mlx_kans_status_t mlx_kans_metal_init(const char* metal_dir);
 
 /** Query active Apple Silicon Metal GPU properties. */

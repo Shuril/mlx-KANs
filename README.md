@@ -11,6 +11,12 @@ This package, `mlx-KANs`, provides an implementation in MLX (using custom Metal 
 
 ## Installation
 
+```bash
+pip install mlx-KANs
+# or with uv
+uv add mlx-KANs
+```
+
 From source:
 
 ```bash

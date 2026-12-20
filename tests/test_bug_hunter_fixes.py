@@ -8,24 +8,24 @@ import json
 from pathlib import Path
 
 import mlx.core as mx
-from mlx.utils import tree_flatten
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from mlx_kans import (
+    KAN,
+    KANGRU,
     BSplineKANLayer,
     ChebyKANLayer,
-    FastKANLayer,
     FasterKANLayer,
+    FastKANLayer,
     FourierKANLayer,
-    GRKANLayer,
     GegenbauerKANLayer,
+    GRKANLayer,
     HermiteKANLayer,
-    KAN,
     KANAttention,
     KANConv1d,
     KANConv2d,
-    KANGRU,
     KANGRUCell,
     KANLinear,
     KATBlock,
@@ -470,6 +470,7 @@ def test_relukan_k_bound_edge_importance_grkan_and_extend_grid_atomicity():
 
 
 def test_realtime_cli_race_handles_nonfinite_values():
+    pytest.importorskip("rich")
     spec = importlib.util.spec_from_file_location("realtime_cli_race", ROOT / "examples" / "realtime_cli_race.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

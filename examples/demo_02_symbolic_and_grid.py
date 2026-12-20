@@ -19,12 +19,13 @@ import time
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
+from mlx import nn
 
 import mlx_kans
 from mlx_kans import KAN
@@ -56,7 +57,7 @@ def setup_dark_style() -> None:
 
 
 def f_surface(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Классический 2D-бенчмарк из статьи KAN: f(x, y) = exp(sin(pi*x) + 0.5*y^2)."""
+    """Классический 2D-бенчмарк в стиле KAN: f(x, y) = exp(0.6*sin(pi*x) + 0.4*y^2)."""
     return np.exp(0.6 * np.sin(np.pi * x) + 0.4 * (y ** 2)).astype(np.float32)
 
 
@@ -75,8 +76,12 @@ def bench_ms(fn, is_mlx: bool = True, warmup: int = 12, iters: int = 80) -> floa
 
 def main() -> None:
     setup_dark_style()
-    info = mlx_kans.native.metal_device_info()
-    print(f"mlx-KANs v{mlx_kans.__version__} | {info['device_name']}")
+    try:
+        info = mlx_kans.native.metal_device_info()
+        device_label = info["device_name"]
+    except RuntimeError:
+        device_label = "CPU (Metal unavailable)"
+    print(f"mlx-KANs v{mlx_kans.__version__} | {device_label}")
 
     mx.random.seed(42)
     rng = np.random.default_rng(42)
@@ -138,7 +143,7 @@ def main() -> None:
     err_lut_l = np.abs(Z_lut_l - Z_kan)
     err_amx = np.abs(Z_amx - Z_kan)
 
-    print(f"\nТочность инференса на 2D-сетке (8100 точек):")
+    print("\nТочность инференса на 2D-сетке (8100 точек):")
     print(f"  Exact Metal KAN vs Truth  : max |err| = {err_kan.max():.5f}, mean = {err_kan.mean():.5f}")
     print(f"  BakedLUT (cubic) vs Exact : max |err| = {err_lut_c.max():.6f}, mean = {err_lut_c.mean():.6f}")
     print(f"  BakedLUT (linear) vs Exact: max |err| = {err_lut_l.max():.6f}, mean = {err_lut_l.mean():.6f}")
@@ -159,10 +164,10 @@ def main() -> None:
         xb_mx = mx.random.normal((b, 64))
         mx.eval(xb_mx)
         xb_np = np.ascontiguousarray(np.asarray(xb_mx, dtype=np.float32))
-        t_metal.append(bench_ms(lambda: bench_model(xb_mx), is_mlx=True))
-        t_lut_metal.append(bench_ms(lambda: bench_lut(xb_mx), is_mlx=True))
-        t_amx.append(bench_ms(lambda: bench_model.forward_amx(xb_np), is_mlx=False))
-        t_lut_neon.append(bench_ms(lambda: bench_lut_amx.forward_amx(xb_np), is_mlx=False))
+        t_metal.append(bench_ms(lambda inp=xb_mx: bench_model(inp), is_mlx=True))
+        t_lut_metal.append(bench_ms(lambda inp=xb_mx: bench_lut(inp), is_mlx=True))
+        t_amx.append(bench_ms(lambda inp=xb_np: bench_model.forward_amx(inp), is_mlx=False))
+        t_lut_neon.append(bench_ms(lambda inp=xb_np: bench_lut_amx.forward_amx(inp), is_mlx=False))
 
     print("\nЗадержка инференса KAN [64 -> 128 -> 64] (мс):")
     print(f"{'Batch':>6} | {'Metal GPU':>10} | {'LUT Metal':>10} | {'CPU AMX':>10} | {'LUT NEON':>10}")

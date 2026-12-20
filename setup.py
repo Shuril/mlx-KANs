@@ -1,5 +1,5 @@
-import os
 import sys
+
 from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
 
@@ -25,16 +25,23 @@ class ObjCBuildExt(build_ext):
         super().build_extensions()
 
 
-extra_compile_args = [
-    "-O3",
-    "-ffp-contract=fast",
-    "-fno-math-errno",
-    "-fno-trapping-math",
-    "-Wall",
-    "-Wextra",
-    "-Wno-unused-function",
-    "-std=c11",
-]
+if sys.platform == "win32":
+    extra_compile_args = [
+        "/O2",
+        "/std:c11",
+        "/W4",
+    ]
+else:
+    extra_compile_args = [
+        "-O3",
+        "-ffp-contract=fast",
+        "-fno-math-errno",
+        "-fno-trapping-math",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-function",
+        "-std=c11",
+    ]
 extra_link_args = []
 sources = [
     "csrc/kan_math.c",
@@ -44,14 +51,14 @@ sources = [
 
 if sys.platform == "darwin":
     sources.append("csrc/metal_runtime.m")
-    extra_compile_args.append("-DMLX_KANS_HAS_METAL=1")
+    define_macros = [("MLX_KANS_HAS_METAL", "1")]
     extra_link_args += [
         "-framework", "Metal",
         "-framework", "Foundation",
         "-framework", "Accelerate",
     ]
 else:
-    extra_compile_args.append("-DMLX_KANS_HAS_METAL=0")
+    define_macros = [("MLX_KANS_HAS_METAL", "0")]
     if sys.platform != "win32":
         extra_link_args.append("-lm")
 
@@ -60,6 +67,7 @@ ext_modules = [
         name="mlx_kans._mlx_kans_c",
         sources=sources,
         include_dirs=["include", "csrc"],
+        define_macros=define_macros,
         extra_compile_args=extra_compile_args,
         extra_link_args=extra_link_args,
     )
@@ -67,7 +75,7 @@ ext_modules = [
 
 setup(
     name="mlx-KANs",
-    version="0.1.4",
+    version="0.2.0",
     packages=find_packages(where="src"),
     package_dir={"": "src"},
     package_data={"mlx_kans": ["metal/*.metal", "py.typed"]},

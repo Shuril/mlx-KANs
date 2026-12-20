@@ -1,13 +1,12 @@
 """Numerical forward correctness tests for all mlx_kans Metal kernels vs fp64 NumPy."""
 
 import math
+
 import mlx.core as mx
 import numpy as np
 import pytest
 
 from mlx_kans.kernels import (
-    baked_lut_kan,
-    bspline_basis,
     bspline_kan,
     fourier_kan,
     im2col_1d,
@@ -18,7 +17,7 @@ from mlx_kans.kernels import (
     relu_kan,
     wav_kan,
 )
-from mlx_kans.layers import BSplineKANLayer, ChebyKANLayer
+from mlx_kans.layers import ChebyKANLayer
 
 
 def np_silu(x):
@@ -29,8 +28,6 @@ def np_bspline_basis(x, grid, k):
     """Pure fp64 Cox-de Boor reference implementation."""
     x64 = x.astype(np.float64)
     g64 = grid.astype(np.float64)
-    B, Din = x64.shape
-    M = g64.shape[1] - 1  # number of degree-0 intervals
     # Degree 0: [B, Din, M]
     # Standard right-inclusive endpoint at t[G+k]
     G = g64.shape[1] - 2 * k - 1

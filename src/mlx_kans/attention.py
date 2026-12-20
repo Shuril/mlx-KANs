@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, List, Optional, Union
+from collections.abc import Callable
+from typing import Any
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
 from .layers import (
     GRKANLayer,
@@ -27,7 +28,7 @@ class KATFFN(nn.Module):
     def __init__(
         self,
         d_model: int,
-        d_ff: Optional[int] = None,
+        d_ff: int | None = None,
         num_groups: int = 8,
         m_degree: int = 5,
         n_degree: int = 4,
@@ -90,7 +91,7 @@ class KANAttention(nn.Module):
         self.v_proj = KANLinear(d_model, d_model, variant=proj_variant, **kan_kwargs)
         self.o_proj = KANLinear(d_model, d_model, variant=proj_variant, **kan_kwargs)
 
-    def __call__(self, x: mx.array, mask: Optional[mx.array] = None) -> mx.array:
+    def __call__(self, x: mx.array, mask: mx.array | None = None) -> mx.array:
         x = _ensure_mx(x)
         if x.ndim != 3 or x.shape[-1] != self.d_model:
             raise ValueError(f"KANAttention expects [B, T, {self.d_model}], got shape {x.shape}.")
@@ -111,12 +112,12 @@ class KANAttention(nn.Module):
         attn_out = attn_out.transpose(0, 2, 1, 3).reshape(B, T, D)
         return self.o_proj(attn_out)
 
-    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+    def set_dtype(self, dtype: mx.Dtype, predicate: Callable[[Any], bool] | None = None) -> None:
         _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:
@@ -130,7 +131,7 @@ class KATBlock(nn.Module):
         self,
         d_model: int,
         num_heads: int = 4,
-        d_ff: Optional[int] = None,
+        d_ff: int | None = None,
         num_groups: int = 8,
         kan_attention: bool = False,
         ffn_variant: str = "rational",
@@ -150,7 +151,7 @@ class KATBlock(nn.Module):
         self.norm2 = nn.RMSNorm(d_model)
         self.norm1.set_dtype(dtype)
         self.norm2.set_dtype(dtype)
-        self.attn: Union[KANAttention, nn.MultiHeadAttention]
+        self.attn: KANAttention | nn.MultiHeadAttention
         if kan_attention:
             self.attn = KANAttention(
                 d_model, num_heads=num_heads, proj_variant="rational",
@@ -162,7 +163,7 @@ class KATBlock(nn.Module):
             self.attn.set_dtype(dtype)
         self._use_kan_attn = kan_attention
 
-        self.ffn: Union[KATFFN, nn.Sequential]
+        self.ffn: KATFFN | nn.Sequential
         if ffn_variant.lower() in ("rational", "grkan", "kat"):
             self.ffn = KATFFN(
                 d_model, d_ff=d_ff, num_groups=num_groups, dropout=dropout, dtype=dtype, **ffn_kwargs
@@ -171,7 +172,7 @@ class KATBlock(nn.Module):
             d_ff_val = d_ff if d_ff is not None else (2 * d_model)
             if d_ff_val < 1:
                 raise ValueError(f"d_ff must be >= 1, got {d_ff_val}.")
-            ffn_layers: List[nn.Module] = [KANLinear(d_model, d_ff_val, variant=ffn_variant, dtype=dtype, **ffn_kwargs)]
+            ffn_layers: list[nn.Module] = [KANLinear(d_model, d_ff_val, variant=ffn_variant, dtype=dtype, **ffn_kwargs)]
             if dropout > 0.0:
                 ffn_layers.append(nn.Dropout(dropout))
             ffn_layers.append(KANLinear(d_ff_val, d_model, variant=ffn_variant, dtype=dtype, **ffn_kwargs))
@@ -179,7 +180,7 @@ class KATBlock(nn.Module):
                 ffn_layers.append(nn.Dropout(dropout))
             self.ffn = nn.Sequential(*ffn_layers)
 
-    def __call__(self, x: mx.array, mask: Optional[mx.array] = None) -> mx.array:
+    def __call__(self, x: mx.array, mask: mx.array | None = None) -> mx.array:
         x = _ensure_mx(x)
         if x.ndim != 3 or x.shape[-1] != self.d_model:
             raise ValueError(f"KATBlock expects [B, T, {self.d_model}], got shape {x.shape}.")
@@ -205,12 +206,12 @@ class KATBlock(nn.Module):
         x = x + self.ffn(self.norm2(x))
         return x
 
-    def set_dtype(self, dtype: mx.Dtype, predicate: Optional[Callable[[Any], bool]] = None) -> None:
+    def set_dtype(self, dtype: mx.Dtype, predicate: Callable[[Any], bool] | None = None) -> None:
         _set_dtype_preserving_bspline_grids(self, dtype, predicate=predicate)
 
     def unfreeze(
         self,
-        keys: Optional[Union[str, List[str]]] = None,
+        keys: str | list[str] | None = None,
         strict: bool = False,
         recurse: bool = True,
     ) -> nn.Module:

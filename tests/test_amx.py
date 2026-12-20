@@ -5,17 +5,17 @@ import numpy as np
 import pytest
 
 from mlx_kans import (
-    BSplineKANLayer,
+    KAN,
     BernsteinKANLayer,
+    BSplineKANLayer,
     ChebyKANLayer,
-    FastKANLayer,
     FasterKANLayer,
+    FastKANLayer,
     FourierKANLayer,
-    GRKANLayer,
     GegenbauerKANLayer,
+    GRKANLayer,
     HermiteKANLayer,
     JacobiKANLayer,
-    KAN,
     LaguerreKANLayer,
     LegendreKANLayer,
     ReLUKANLayer,

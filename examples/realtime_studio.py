@@ -16,25 +16,25 @@
 from __future__ import annotations
 
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import queue
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional
-from urllib.parse import urlparse
 import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlparse
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten
 import numpy as np
+from mlx import nn
+from mlx.utils import tree_flatten
 
 import mlx_kans
-from mlx_kans import BSplineKANLayer, KAN
+from mlx_kans import KAN, BSplineKANLayer
 
 
 def count_params(model: nn.Module) -> int:
@@ -148,14 +148,14 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
-def _validate_cmd(cmd: Any) -> Dict[str, Any]:
+def _validate_cmd(cmd: Any) -> dict[str, Any]:
     """Validate incoming POST /api/cmd payload; raises ValueError on invalid input."""
     if not isinstance(cmd, dict):
-        raise ValueError("Command payload must be a JSON object.")
+        raise ValueError("Command payload must be a JSON object.")  # noqa: TRY004
     action = cmd.get("action")
     if not isinstance(action, str) or action not in _VALID_ACTIONS:
         raise ValueError(f"Invalid action: {action!r}")
-    out: Dict[str, Any] = {"action": action}
+    out: dict[str, Any] = {"action": action}
     if action != "config":
         return out
     if "mode" in cmd:
@@ -200,14 +200,17 @@ class RealtimeEngine:
     """Единый поток MLX (потокобезопасно для Metal), транслирующий кадры состояния в SSE."""
 
     def __init__(self) -> None:
-        self.cmd_q: "queue.Queue[dict]" = queue.Queue()
+        self.cmd_q: queue.Queue[dict] = queue.Queue()
         self.lock = threading.Lock()
-        self.latest_frame: Optional[dict] = None
-        self.latest_frame_json: Optional[bytes] = None
+        self.latest_frame: dict | None = None
+        self.latest_frame_json: bytes | None = None
         self.frame_seq = 0
         self.frame_cond = threading.Condition(self.lock)
         self.stop_event = threading.Event()
-        self.device_info = mlx_kans.native.metal_device_info()
+        try:
+            self.device_info = mlx_kans.native.metal_device_info()
+        except RuntimeError:
+            self.device_info = {"device_name": "CPU (Metal unavailable)", "simd_width": 0}
 
         # Активное состояние симуляции
         self.mode = "1d"  # "1d" | "2d" | "speed"
@@ -348,7 +351,7 @@ class RealtimeEngine:
             eg = np.asarray(self.kan1.layers[0].eval_edge_grid(t_edge))  # [1, 50, 10]
             for j in range(min(6, eg.shape[2])):
                 edges.append([round(float(v), 4) for v in eg[0, :, j]])
-        except Exception:
+        except Exception:  # noqa: BLE001
             edges = []
 
         self._publish({
@@ -483,32 +486,39 @@ class RealtimeEngine:
                         self._init_speed()
                 elif action == "config":
                     new_mode = cmd.get("mode", self.mode)
+                    mode_changed = new_mode != self.mode
+                    do_reinit = cmd.get("reinit", True) or mode_changed
+                    lr_changed = "lr" in cmd
                     self.variant = cmd.get("variant", self.variant)
-                    self.grid_size = int(cmd.get("grid_size", self.grid_size))
-                    self.lr = float(cmd.get("lr", self.lr))
+                    if do_reinit:
+                        self.grid_size = int(cmd.get("grid_size", self.grid_size))
+                    if lr_changed:
+                        self.lr = float(cmd["lr"])
                     self.func_name = cmd.get("func_name", self.func_name)
                     self.ds_name = cmd.get("ds_name", self.ds_name)
                     self.speed_batch = int(cmd.get("speed_batch", self.speed_batch))
-                    mode_changed = new_mode != self.mode
                     self.mode = new_mode
-                    if cmd.get("reinit", True) or mode_changed:
+                    if do_reinit:
                         if self.mode == "1d":
                             self._init_1d()
                         elif self.mode == "2d":
                             self._init_2d()
-                        else:
-                            if not hasattr(self, "sp_kan"):
-                                self._init_speed()
-                elif action == "extend_grid":
-                    if self.mode == "1d" and isinstance(self.kan1.layers[0], BSplineKANLayer):
-                        new_g = min(24, self.grid_size + 4)
-                        if new_g > self.grid_size:
-                            self.kan1.extend_grid(new_grid_size=new_g, x=self.x1_tr)
-                            self.grid_size = new_g
-                            self.k1_params = count_params(self.kan1)
-                            self.opt_k1 = optim.AdamW(learning_rate=self.lr * 0.45)
-                            self.grid_events.append(max(0, len(self.hist_k1) - 1))
-            except Exception as exc:
+                        elif not hasattr(self, "sp_kan"):
+                            self._init_speed()
+                    elif lr_changed:
+                        for opt_name in ("opt_k1", "opt_m1", "opt_k2", "opt_m2"):
+                            opt = getattr(self, opt_name, None)
+                            if opt is not None:
+                                opt.learning_rate = self.lr
+                elif action == "extend_grid" and self.mode == "1d" and isinstance(self.kan1.layers[0], BSplineKANLayer):
+                    new_g = min(24, self.grid_size + 4)
+                    if new_g > self.grid_size:
+                        self.kan1.extend_grid(new_grid_size=new_g, x=self.x1_tr)
+                        self.grid_size = new_g
+                        self.k1_params = count_params(self.kan1)
+                        self.opt_k1 = optim.AdamW(learning_rate=self.lr * 0.45)
+                        self.grid_events.append(max(0, len(self.hist_k1) - 1))
+            except Exception as exc:  # noqa: BLE001
                 print(f"[realtime_studio] command error: {exc}", file=sys.stderr)
 
     def _run_loop(self) -> None:
@@ -529,7 +539,7 @@ class RealtimeEngine:
                 else:
                     self._step_speed()
                     time.sleep(0.15)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 print(f"[realtime_studio] loop error: {exc}", file=sys.stderr)
                 time.sleep(0.1)
 
@@ -728,16 +738,19 @@ function switchMode(mode) {
 
 function applyConfig(reinit) {
   const b = BATCHES[parseInt(document.getElementById("rngBatch").value, 10)];
-  sendCmd({
+  const payload = {
     action: "config",
     mode: curMode,
     variant: document.getElementById("selVariant").value,
     func_name: document.getElementById("selFunc").value,
     ds_name: document.getElementById("selDs").value,
     speed_batch: b,
-    grid_size: 6,
     reinit: reinit
-  });
+  };
+  if (reinit) {
+    payload.grid_size = 6;
+  }
+  sendCmd(payload);
 }
 
 function onBatchSlider(idx) {
@@ -1004,7 +1017,7 @@ def make_handler(engine: RealtimeEngine):
                     while not engine.stop_event.is_set():
                         with engine.frame_cond:
                             engine.frame_cond.wait_for(
-                                lambda: engine.frame_seq != last_seq or engine.stop_event.is_set(),
+                                lambda seq=last_seq: engine.frame_seq != seq or engine.stop_event.is_set(),
                                 timeout=1.0,
                             )
                             frame_json = engine.latest_frame_json

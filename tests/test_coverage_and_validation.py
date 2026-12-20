@@ -2,31 +2,26 @@
 
 from __future__ import annotations
 
+import mlx.core as mx
 import numpy as np
 import pytest
-import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
-import mlx_kans
 from mlx_kans import (
     KAN,
-    BSplineKANLayer,
+    KANGRU,
+    KATFFN,
     BakedLUTKANLayer,
+    BSplineKANLayer,
     FastKANLayer,
-    FourierKANLayer,
-    GRKANLayer,
     KANAttention,
     KANConv1d,
     KANConv2d,
-    KANGRU,
     KANGRUCell,
     KANLayerBase,
     KANLinear,
     KATBlock,
-    KATFFN,
     MultKANLayer,
-    ReLUKANLayer,
-    WavKANLayer,
     kernels,
     native,
 )

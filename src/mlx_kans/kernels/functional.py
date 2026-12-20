@@ -10,13 +10,12 @@ Execution paths:
 
 from __future__ import annotations
 
-from functools import lru_cache
 import math
-from typing import Optional
+from functools import lru_cache
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 from ._loader import choose_tg_2d, choose_tg_3d, get_metal_kernel
 
@@ -68,6 +67,7 @@ def _apply_base_act_mlx(x: mx.array, act_id: int) -> mx.array:
     if act_id == 3:
         return mx.tanh(x)
     if act_id == 4:
+        # x * x preserves NaN in both forward (NaN*NaN=NaN) and backward (2*x=NaN), matching common.metal:62
         return mx.where(mx.isnan(x), x * x, nn.relu(x))
     if act_id == 5:
         return x
@@ -77,9 +77,9 @@ def _apply_base_act_mlx(x: mx.array, act_id: int) -> mx.array:
 def _linear_combine_act(
     basis_2d: mx.array,
     w_basis_2d: mx.array,
-    act_x: Optional[mx.array],
-    w_base: Optional[mx.array],
-    bias: Optional[mx.array],
+    act_x: mx.array | None,
+    w_base: mx.array | None,
+    bias: mx.array | None,
 ) -> mx.array:
     """Fused GEMM + precomputed base activation residual + bias via Apple GPU addmm epilogue."""
     if bias is not None:
@@ -95,8 +95,8 @@ def _linear_combine(
     basis_2d: mx.array,
     w_basis_2d: mx.array,
     x2: mx.array,
-    w_base: Optional[mx.array],
-    bias: Optional[mx.array],
+    w_base: mx.array | None,
+    bias: mx.array | None,
     act_id: int,
 ) -> mx.array:
     """Fused GEMM + optional base activation residual + bias via Apple GPU addmm epilogue."""
@@ -243,7 +243,7 @@ def _restore_leading(y: mx.array, orig_shape: tuple):
     return y.reshape(*orig_shape[:-1], y.shape[-1])
 
 
-def _promoted_dtype(*arrays: Optional[mx.array]) -> mx.Dtype:
+def _promoted_dtype(*arrays: mx.array | None) -> mx.Dtype:
     dt = None
     for a in arrays:
         if a is not None:
@@ -251,7 +251,7 @@ def _promoted_dtype(*arrays: Optional[mx.array]) -> mx.Dtype:
     return dt if dt is not None else mx.float32
 
 
-def _validate_base_act(base_act: Optional[str]) -> int:
+def _validate_base_act(base_act: str | None) -> int:
     if base_act not in ACT_MAP:
         raise ValueError(f"Unknown base_act '{base_act}'. Valid: {sorted(k for k in ACT_MAP if k is not None)}.")
     return ACT_MAP[base_act]
@@ -439,10 +439,10 @@ def bspline_kan(
     x: mx.array | np.ndarray,
     grid: mx.array,
     w_spl: mx.array,
-    w_base: Optional[mx.array] = None,
-    bias: Optional[mx.array] = None,
+    w_base: mx.array | None = None,
+    bias: mx.array | None = None,
     k: int = 3,
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
     backend: str = "auto",
 ) -> mx.array:
     """Metal B-Spline KAN op with unrolled sparse kernels and exact analytical VJP."""
@@ -666,10 +666,10 @@ def rbf_kan(
     centers: mx.array,
     inv_scale: mx.array,
     w_rbf: mx.array,
-    w_base: Optional[mx.array] = None,
-    bias: Optional[mx.array] = None,
+    w_base: mx.array | None = None,
+    bias: mx.array | None = None,
     mode: str = "gaussian",
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
     learn_grid: bool = False,
     backend: str = "auto",
 ) -> mx.array:
@@ -771,12 +771,12 @@ def _make_relukan_fused_op(k: int, K: int, act_id: int, has_bias: bool):
 def relu_kan(
     x: mx.array | np.ndarray,
     w_relu: mx.array,
-    w_base: Optional[mx.array] = None,
-    bias: Optional[mx.array] = None,
+    w_base: mx.array | None = None,
+    bias: mx.array | None = None,
     x_min: float = -1.0,
     x_max: float = 1.0,
     k: int = 3,
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
     backend: str = "auto",
 ) -> mx.array:
     """Sparse-support ReLU-KAN Metal kernel op with exact analytical VJP."""
@@ -1023,13 +1023,13 @@ def _make_poly_fused_op(poly_id: int, normalize: int, act_id: int, has_bias: boo
 def poly_kan(
     x: mx.array | np.ndarray,
     w_poly: mx.array,
-    w_base: Optional[mx.array] = None,
-    bias: Optional[mx.array] = None,
+    w_base: mx.array | None = None,
+    bias: mx.array | None = None,
     poly_type: str = "cheby1",
     alpha: float = 0.0,
     beta: float = 0.0,
     normalize: bool = True,
-    base_act: Optional[str] = None,
+    base_act: str | None = None,
     backend: str = "auto",
 ) -> mx.array:
     """Zero-spill Orthogonal/Classical Polynomial KAN Metal kernel op."""
@@ -1205,9 +1205,9 @@ def _make_fourier_fused_op(G: int, act_id: int, has_bias: bool):
 def fourier_kan(
     x: mx.array | np.ndarray,
     w_fourier: mx.array,
-    w_base: Optional[mx.array] = None,
-    bias: Optional[mx.array] = None,
-    base_act: Optional[str] = None,
+    w_base: mx.array | None = None,
+    bias: mx.array | None = None,
+    base_act: str | None = None,
     backend: str = "auto",
 ) -> mx.array:
     """FourierKAN Metal kernel op with single-sincos recurrence & custom VJP."""
@@ -1329,10 +1329,10 @@ def wav_kan(
     w_wav: mx.array,
     mu: mx.array,
     scale: mx.array,
-    w_base: Optional[mx.array] = None,
-    bias: Optional[mx.array] = None,
+    w_base: mx.array | None = None,
+    bias: mx.array | None = None,
     wavelet: str = "mexican_hat",
-    base_act: Optional[str] = "silu",
+    base_act: str | None = "silu",
 ) -> mx.array:
     """Zero-3D-allocation WavKAN Metal kernel op with custom VJP."""
     if wavelet not in WAVELET_TYPE_MAP:
@@ -1583,7 +1583,7 @@ def im2col_1d(
 def baked_lut_kan(
     x: mx.array | np.ndarray,
     lut: mx.array,
-    bias: Optional[mx.array] = None,
+    bias: mx.array | None = None,
     x_min: float = -3.0,
     x_max: float = 3.0,
     interp: str = "linear",

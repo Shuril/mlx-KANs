@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 import pytest
+from mlx import nn
 from scipy import special
 
 from mlx_kans import (

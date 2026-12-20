@@ -16,16 +16,17 @@ import time
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten
 import numpy as np
+from mlx import nn
+from mlx.utils import tree_flatten
 
 import mlx_kans
-from mlx_kans import KAN, KANConv2d, KANGRU, KATBlock, MultKANLayer
+from mlx_kans import KAN, KANGRU, KANConv2d, KATBlock, MultKANLayer
 
 OUT_DIR = Path(__file__).resolve().parent / "outputs"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -187,8 +188,12 @@ def run_sequence_demo():
 
 def main() -> None:
     setup_dark_style()
-    info = mlx_kans.native.metal_device_info()
-    print(f"mlx-KANs v{mlx_kans.__version__} | {info['device_name']}")
+    try:
+        info = mlx_kans.native.metal_device_info()
+        device_label = info["device_name"]
+    except RuntimeError:
+        device_label = "CPU (Metal unavailable)"
+    print(f"mlx-KANs v{mlx_kans.__version__} | {device_label}")
 
     # 1. Спирали
     X_np, y_np = make_two_spirals(n_per_class=200, noise=0.055, seed=42)

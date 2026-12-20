@@ -11,6 +11,12 @@
 
 ## Установка
 
+```bash
+pip install mlx-KANs
+# или через uv
+uv add mlx-KANs
+```
+
 Из исходников:
 
 ```bash
