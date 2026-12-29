@@ -14,25 +14,20 @@ from .layers import (
     KANLayerBase,
     KANLinear,
     _ensure_mx,
+    _require_int,
     _set_dtype_preserving_bspline_grids,
     _unfreeze_preserving_frozen_buffers,
 )
 
 
-def _require_int(v: int, name: str) -> int:
-    if isinstance(v, bool) or not isinstance(v, int):
-        raise ValueError(f"{name} must be an int, got {type(v).__name__}.")  # noqa: TRY004
-    return int(v)
-
-
 def _pair(v: int | tuple[int, int], name: str = "arg") -> tuple[int, int]:
     if isinstance(v, bool):
         raise ValueError(f"{name} must be an int or 2-tuple of ints, got bool.")  # noqa: TRY004
-    if isinstance(v, int):
-        return (v, v)
-    if isinstance(v, (tuple, list)) and len(v) == 2:
-        return (_require_int(v[0], name), _require_int(v[1], name))
-    raise ValueError(f"{name} must be an int or 2-tuple of ints, got {v!r}.")
+    if isinstance(v, (tuple, list)):
+        if len(v) == 2:
+            return (_require_int(v[0], name), _require_int(v[1], name))
+        raise ValueError(f"{name} must be an int or 2-tuple of ints, got {v!r}.")
+    return (_require_int(v, name), _require_int(v, name))
 
 
 def _im2col_2d_mlx(

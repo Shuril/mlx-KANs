@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "mlx_kans.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -62,6 +63,48 @@ static const char* kStandaloneMetalSource =
     "    return 0.0f;\n"
     "}\n"
     "\n"
+    "inline float kan_scale_p64(float v) {\n"
+    "    uint bits = as_type<uint>(v);\n"
+    "    uint exp = (bits >> 23) & 0xFFu;\n"
+    "    uint mant = bits & 0x7FFFFFu;\n"
+    "    if (exp == 0u) {\n"
+    "        if (mant == 0u) return v;\n"
+    "        float mag = float(mant) * 2.5849394142282115e-26f;\n"
+    "        return (bits & 0x80000000u) ? -mag : mag;\n"
+    "    }\n"
+    "    return v * 1.8446744073709552e19f;\n"
+    "}\n"
+    "\n"
+    "inline int kan_f32_ord(float v) {\n"
+    "    uint u = as_type<uint>(v);\n"
+    "    if ((u & 0x7FFFFFFFu) == 0u) return 0;\n"
+    "    return (u & 0x80000000u) ? -int(u & 0x7FFFFFFFu) : int(u);\n"
+    "}\n"
+    "\n"
+    "inline void bspline_span_weights(float x, float t_lo, float t_hi, thread float& wr, thread float& wl) {\n"
+    "    float m = fmax(fabs(x), fmax(fabs(t_lo), fabs(t_hi)));\n"
+    "    if (m < 1.0f) {\n"
+    "        x = kan_scale_p64(x);\n"
+    "        t_lo = kan_scale_p64(t_lo);\n"
+    "        t_hi = kan_scale_p64(t_hi);\n"
+    "    }\n"
+    "    float l = x - t_lo;\n"
+    "    float r = t_hi - x;\n"
+    "    float d = l + r;\n"
+    "    if (isinf(d) || isinf(l) || isinf(r)) {\n"
+    "        l = 0.25f * x - 0.25f * t_lo;\n"
+    "        r = 0.25f * t_hi - 0.25f * x;\n"
+    "        d = l + r;\n"
+    "    }\n"
+    "    if (fabs(d) > 1.17549435e-38f) {\n"
+    "        wr = r / d;\n"
+    "        wl = l / d;\n"
+    "    } else {\n"
+    "        wr = 0.0f;\n"
+    "        wl = 0.0f;\n"
+    "    }\n"
+    "}\n"
+    "\n"
     "struct BSplineParams {\n"
     "    int B;\n"
     "    int D_in;\n"
@@ -97,8 +140,6 @@ static const char* kStandaloneMetalSource =
     "    device const float* w_base_o = w_base + ulong(o) * ulong(p.D_in);\n"
     "\n"
     "    float N[16];\n"
-    "    float left[16];\n"
-    "    float right[16];\n"
     "\n"
     "    for (int d = 0; d < p.D_in; ++d) {\n"
     "        float xv = xb[d];\n"
@@ -110,20 +151,21 @@ static const char* kStandaloneMetalSource =
     "            continue;\n"
     "        }\n"
     "        device const float* t = grid + ulong(d) * ulong(grid_stride);\n"
-    "        if (!(xv >= t[k] && xv <= t[p.G + k])) {\n"
+    "        int ox = kan_f32_ord(xv);\n"
+    "        if (!(ox >= kan_f32_ord(t[k]) && ox <= kan_f32_ord(t[p.G + k]))) {\n"
     "            continue;\n"
     "        }\n"
     "        int lo = k;\n"
     "        int hi = p.G + k - 1;\n"
-    "        if (xv <= t[lo]) {\n"
-    "            while (lo < hi && t[lo] == t[lo + 1]) lo++;\n"
-    "        } else if (xv >= t[hi + 1]) {\n"
-    "            while (hi > lo && t[hi] == t[hi + 1]) hi--;\n"
+    "        if (ox <= kan_f32_ord(t[lo])) {\n"
+    "            while (lo < hi && kan_f32_ord(t[lo]) == kan_f32_ord(t[lo + 1])) lo++;\n"
+    "        } else if (ox >= kan_f32_ord(t[hi + 1])) {\n"
+    "            while (hi > lo && kan_f32_ord(t[hi]) == kan_f32_ord(t[hi + 1])) hi--;\n"
     "            lo = hi;\n"
     "        } else {\n"
     "            while (lo < hi) {\n"
     "                int mid = lo + ((hi - lo + 1) >> 1);\n"
-    "                if (xv < t[mid]) hi = mid - 1;\n"
+    "                if (ox < kan_f32_ord(t[mid])) hi = mid - 1;\n"
     "                else lo = mid;\n"
     "            }\n"
     "        }\n"
@@ -131,14 +173,13 @@ static const char* kStandaloneMetalSource =
     "\n"
     "        N[0] = 1.0f;\n"
     "        for (int j = 1; j <= k; ++j) {\n"
-    "            left[j] = xv - t[s + 1 - j];\n"
-    "            right[j] = t[s + j] - xv;\n"
     "            float saved = 0.0f;\n"
     "            for (int r = 0; r < j; ++r) {\n"
-    "                float denom = right[r + 1] + left[j - r];\n"
-    "                float tmp = (fabs(denom) > 1.17549435e-38f) ? (N[r] / denom) : 0.0f;\n"
-    "                N[r] = saved + right[r + 1] * tmp;\n"
-    "                saved = left[j - r] * tmp;\n"
+    "                float nr = N[r];\n"
+    "                float wr, wl;\n"
+    "                bspline_span_weights(xv, t[s + 1 - j + r], t[s + r + 1], wr, wl);\n"
+    "                N[r] = saved + nr * wr;\n"
+    "                saved = nr * wl;\n"
     "            }\n"
     "            N[j] = saved;\n"
     "        }\n"
@@ -158,8 +199,9 @@ static const char* kStandaloneMetalSource =
     "    int D_in;\n"
     "    int D_out;\n"
     "    int lut_size;\n"
-    "    float x_mid;\n"
+    "    float x_anchor;\n"
     "    float scale;\n"
+    "    float u_anchor;\n"
     "    int has_bias;\n"
     "};\n"
     "\n"
@@ -179,11 +221,16 @@ static const char* kStandaloneMetalSource =
     "    device const float* xb = x + ulong(b) * ulong(p.D_in);\n"
     "    device const float* lut_o = lut + ulong(o) * ulong(p.D_in) * ulong(p.lut_size);\n"
     "    float max_u = float(p.lut_size - 1);\n"
-    "    float half_max_u = 0.5f * max_u;\n"
     "    int max_i = p.lut_size - 2;\n"
+    "    const bool prescale = (p.scale > 1e20f) && (fabs(p.x_anchor) < 1e15f);\n"
+    "    const float eff_anchor = prescale ? kan_scale_p64(p.x_anchor) : p.x_anchor;\n"
+    "    const float eff_scale = prescale ? (p.scale * 5.421010862427522e-20f) : p.scale;\n"
     "\n"
     "    for (int d = 0; d < p.D_in; ++d) {\n"
-    "        float u_raw = fma(xb[d] - p.x_mid, p.scale, half_max_u);\n"
+    "        float xv = xb[d];\n"
+    "        float u_raw = prescale\n"
+    "            ? fma(kan_scale_p64(xv) - eff_anchor, eff_scale, p.u_anchor)\n"
+    "            : fma(xv - p.x_anchor, p.scale, p.u_anchor);\n"
     "        if (isnan(u_raw)) {\n"
     "            acc = NAN;\n"
     "            break;\n"
@@ -529,7 +576,7 @@ mlx_kans_status_t mlx_kans_metal_bspline_forward(
 
 typedef struct {
     int32_t B, D_in, D_out, lut_size;
-    float x_mid, scale;
+    float x_anchor, scale, u_anchor;
     int32_t has_bias;
 } LUTParamsHost;
 
@@ -552,9 +599,12 @@ mlx_kans_status_t mlx_kans_metal_lut_forward(
     }
     const float x_mid = (float)(0.5 * ((double)x_min + (double)x_max));
     const float scale = (float)((double)(lut_size - 1) / ((double)x_max - (double)x_min));
-    if (!isfinite(x_mid) || !isfinite(scale) || !(scale > 0.0f)) {
+    if (!isfinite(x_mid) || !isfinite(scale) || !(scale >= FLT_MIN)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
+    const int use_lo = isfinite(x_max - x_min);
+    const float x_anchor = use_lo ? x_min : x_mid;
+    const float u_anchor = use_lo ? 0.0f : (0.5f * (float)(lut_size - 1));
     size_t x_bytes, lut_bytes, y_bytes;
     if (!calc_f32_bytes2(B, D_in, &x_bytes) ||
         !calc_f32_bytes3(D_out, D_in, lut_size, &lut_bytes) ||
@@ -584,8 +634,9 @@ mlx_kans_status_t mlx_kans_metal_lut_forward(
 
         LUTParamsHost params = {
             B, D_in, D_out, lut_size,
-            x_mid,
+            x_anchor,
             scale,
+            u_anchor,
             bias != NULL ? 1 : 0
         };
 

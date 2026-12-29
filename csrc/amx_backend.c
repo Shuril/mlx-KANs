@@ -407,8 +407,29 @@ static mlx_kans_status_t add_base_and_bias_amx(
     return MLX_KANS_OK;
 }
 
-static inline float safe_div_f(float a, float b) {
-    return (fabsf(b) > FLT_MIN) ? (a / b) : 0.0f;
+static inline void bspline_span_weights(float x, float t_lo, float t_hi, float* wr, float* wl) {
+    float m = fmaxf(fabsf(x), fmaxf(fabsf(t_lo), fabsf(t_hi)));
+    if (m < 1.0f) {
+        const float S = 1.8446744073709552e19f; /* 2^64 exact power of 2 */
+        x *= S;
+        t_lo *= S;
+        t_hi *= S;
+    }
+    float l = x - t_lo;
+    float r = t_hi - x;
+    float d = l + r;
+    if (isinf(d) || isinf(l) || isinf(r)) {
+        l = 0.25f * x - 0.25f * t_lo;
+        r = 0.25f * t_hi - 0.25f * x;
+        d = l + r;
+    }
+    if (fabsf(d) > FLT_MIN) {
+        *wr = r / d;
+        *wl = l / d;
+    } else {
+        *wr = 0.0f;
+        *wl = 0.0f;
+    }
 }
 
 static inline int32_t find_span_fast(const float* t, int32_t G, int32_t k, float x) {
@@ -463,31 +484,26 @@ static void amx_bspline_fill_rows(
                 if (!(xv >= t[3] && xv <= t[G + 3])) continue;
                 int32_t s = find_span_fast(t, G, 3, xv);
 
-                float l1 = xv - t[s];
-                float r1 = t[s + 1] - xv;
-                float inv1 = safe_div_f(1.0f, r1 + l1);
-                float a0 = r1 * inv1;
-                float a1 = l1 * inv1;
+                float a0, a1;
+                bspline_span_weights(xv, t[s], t[s + 1], &a0, &a1);
 
-                float l2 = xv - t[s - 1];
-                float r2 = t[s + 2] - xv;
-                float q0 = safe_div_f(a0, r1 + l2);
-                float q1 = safe_div_f(a1, r2 + l1);
-                float b0 = r1 * q0;
-                float b1 = l2 * q0 + r2 * q1;
-                float b2 = l1 * q1;
+                float wr20, wl20, wr21, wl21;
+                bspline_span_weights(xv, t[s - 1], t[s + 1], &wr20, &wl20);
+                bspline_span_weights(xv, t[s], t[s + 2], &wr21, &wl21);
+                float b0 = a0 * wr20;
+                float b1 = a0 * wl20 + a1 * wr21;
+                float b2 = a1 * wl21;
 
-                float l3 = xv - t[s - 2];
-                float r3 = t[s + 3] - xv;
-                float u0 = safe_div_f(b0, r1 + l3);
-                float u1 = safe_div_f(b1, r2 + l2);
-                float u2 = safe_div_f(b2, r3 + l1);
+                float wr30, wl30, wr31, wl31, wr32, wl32;
+                bspline_span_weights(xv, t[s - 2], t[s + 1], &wr30, &wl30);
+                bspline_span_weights(xv, t[s - 1], t[s + 2], &wr31, &wl31);
+                bspline_span_weights(xv, t[s], t[s + 3], &wr32, &wl32);
 
                 float* dst = out_b + (size_t)d * K + (s - 3);
-                dst[0] = r1 * u0;
-                dst[1] = l3 * u0 + r2 * u1;
-                dst[2] = l2 * u1 + r3 * u2;
-                dst[3] = l1 * u2;
+                dst[0] = b0 * wr30;
+                dst[1] = b0 * wl30 + b1 * wr31;
+                dst[2] = b1 * wl31 + b2 * wr32;
+                dst[3] = b2 * wl32;
             }
         }
     } else if (k == 2) {
@@ -505,21 +521,17 @@ static void amx_bspline_fill_rows(
                 if (!(xv >= t[2] && xv <= t[G + 2])) continue;
                 int32_t s = find_span_fast(t, G, 2, xv);
 
-                float l1 = xv - t[s];
-                float r1 = t[s + 1] - xv;
-                float inv1 = safe_div_f(1.0f, r1 + l1);
-                float n0 = r1 * inv1;
-                float n1 = l1 * inv1;
+                float n0, n1;
+                bspline_span_weights(xv, t[s], t[s + 1], &n0, &n1);
 
-                float l2 = xv - t[s - 1];
-                float r2 = t[s + 2] - xv;
-                float t0 = safe_div_f(n0, r1 + l2);
-                float t1 = safe_div_f(n1, r2 + l1);
+                float wr0, wl0, wr1, wl1;
+                bspline_span_weights(xv, t[s - 1], t[s + 1], &wr0, &wl0);
+                bspline_span_weights(xv, t[s], t[s + 2], &wr1, &wl1);
 
                 float* dst = out_b + (size_t)d * K + (s - 2);
-                dst[0] = r1 * t0;
-                dst[1] = l2 * t0 + r2 * t1;
-                dst[2] = l1 * t1;
+                dst[0] = n0 * wr0;
+                dst[1] = n0 * wl0 + n1 * wr1;
+                dst[2] = n1 * wl1;
             }
         }
     } else if (k == 1) {
@@ -536,16 +548,12 @@ static void amx_bspline_fill_rows(
                 const float* t = grid + (size_t)d * grid_stride;
                 if (!(xv >= t[1] && xv <= t[G + 1])) continue;
                 int32_t s = find_span_fast(t, G, 1, xv);
-                float l1 = xv - t[s];
-                float r1 = t[s + 1] - xv;
-                float inv1 = safe_div_f(1.0f, r1 + l1);
                 float* dst = out_b + (size_t)d * K + (s - 1);
-                dst[0] = r1 * inv1;
-                dst[1] = l1 * inv1;
+                bspline_span_weights(xv, t[s], t[s + 1], &dst[0], &dst[1]);
             }
         }
     } else {
-        float N[16], left[16], right[16];
+        float N[16];
         for (int32_t b = b_start; b < b_end; ++b) {
             const float* xb = x + (size_t)b * D_in;
             float* out_b = basis + (size_t)b * DK;
@@ -561,13 +569,13 @@ static void amx_bspline_fill_rows(
                 int32_t s = find_span_fast(t, G, k, xv);
                 N[0] = 1.0f;
                 for (int32_t j = 1; j <= k; ++j) {
-                    left[j] = xv - t[s + 1 - j];
-                    right[j] = t[s + j] - xv;
                     float saved = 0.0f;
                     for (int32_t r = 0; r < j; ++r) {
-                        float tmp = safe_div_f(N[r], right[r + 1] + left[j - r]);
-                        N[r] = saved + right[r + 1] * tmp;
-                        saved = left[j - r] * tmp;
+                        float nr = N[r];
+                        float wr, wl;
+                        bspline_span_weights(xv, t[s + 1 - j + r], t[s + r + 1], &wr, &wl);
+                        N[r] = saved + nr * wr;
+                        saved = nr * wl;
                     }
                     N[j] = saved;
                 }
@@ -628,7 +636,7 @@ mlx_kans_status_t mlx_kans_amx_bspline_forward(
 
     /* Sparse NEON direct accumulation fast path for small B (skips ~70-85% zero work) */
     if (B <= 2 && K > k + 1) {
-        float N[16], left[16], right[16];
+        float N[16];
         for (int32_t b = 0; b < B; ++b) {
             const float* xb = x + (size_t)b * D_in;
             float* yb = y + (size_t)b * D_out;
@@ -646,30 +654,25 @@ mlx_kans_status_t mlx_kans_amx_bspline_forward(
                 const float* w_base_d = w_spl + ((size_t)d * K + (size_t)(s - k)) * D_out;
 
                 if (k == 3) {
-                    float l1 = xv - t[s];
-                    float r1 = t[s + 1] - xv;
-                    float inv1 = safe_div_f(1.0f, r1 + l1);
-                    float a0 = r1 * inv1;
-                    float a1 = l1 * inv1;
+                    float a0, a1;
+                    bspline_span_weights(xv, t[s], t[s + 1], &a0, &a1);
 
-                    float l2 = xv - t[s - 1];
-                    float r2 = t[s + 2] - xv;
-                    float q0 = safe_div_f(a0, r1 + l2);
-                    float q1 = safe_div_f(a1, r2 + l1);
-                    float b0 = r1 * q0;
-                    float b1 = l2 * q0 + r2 * q1;
-                    float b2 = l1 * q1;
+                    float wr20, wl20, wr21, wl21;
+                    bspline_span_weights(xv, t[s - 1], t[s + 1], &wr20, &wl20);
+                    bspline_span_weights(xv, t[s], t[s + 2], &wr21, &wl21);
+                    float b0 = a0 * wr20;
+                    float b1 = a0 * wl20 + a1 * wr21;
+                    float b2 = a1 * wl21;
 
-                    float l3 = xv - t[s - 2];
-                    float r3 = t[s + 3] - xv;
-                    float u0 = safe_div_f(b0, r1 + l3);
-                    float u1 = safe_div_f(b1, r2 + l2);
-                    float u2 = safe_div_f(b2, r3 + l1);
+                    float wr30, wl30, wr31, wl31, wr32, wl32;
+                    bspline_span_weights(xv, t[s - 2], t[s + 1], &wr30, &wl30);
+                    bspline_span_weights(xv, t[s - 1], t[s + 2], &wr31, &wl31);
+                    bspline_span_weights(xv, t[s], t[s + 3], &wr32, &wl32);
 
-                    float n0 = r1 * u0;
-                    float n1 = l3 * u0 + r2 * u1;
-                    float n2 = l2 * u1 + r3 * u2;
-                    float n3 = l1 * u2;
+                    float n0 = b0 * wr30;
+                    float n1 = b0 * wl30 + b1 * wr31;
+                    float n2 = b1 * wl31 + b2 * wr32;
+                    float n3 = b2 * wl32;
 
                     const float* w0 = w_base_d;
                     const float* w1 = w0 + D_out;
@@ -696,13 +699,13 @@ mlx_kans_status_t mlx_kans_amx_bspline_forward(
                 } else {
                     N[0] = 1.0f;
                     for (int32_t j = 1; j <= k; ++j) {
-                        left[j] = xv - t[s + 1 - j];
-                        right[j] = t[s + j] - xv;
                         float saved = 0.0f;
                         for (int32_t r = 0; r < j; ++r) {
-                            float tmp = safe_div_f(N[r], right[r + 1] + left[j - r]);
-                            N[r] = saved + right[r + 1] * tmp;
-                            saved = left[j - r] * tmp;
+                            float nr = N[r];
+                            float wr, wl;
+                            bspline_span_weights(xv, t[s + 1 - j + r], t[s + r + 1], &wr, &wl);
+                            N[r] = saved + nr * wr;
+                            saved = nr * wl;
                         }
                         N[j] = saved;
                     }
@@ -923,10 +926,10 @@ static void amx_relukan_fill_rows(
     int32_t k,
     int32_t K,
     int32_t DK,
-    float x_min,
-    float h,
+    float x_mid,
+    float half_G,
     float inv_h,
-    float inv_W,
+    float inv_kp1,
     float min_pos,
     float max_pos
 ) {
@@ -945,7 +948,7 @@ static void amx_relukan_fill_rows(
                 for (int32_t c = 0; c < K; ++c) dst_nan[c] = xv;
                 continue;
             }
-            float pos = (xv - x_min) * inv_h;
+            float pos = fmaf(xv - x_mid, inv_h, half_G);
             if (!(pos > min_pos && pos < max_pos)) {
                 continue;
             }
@@ -958,12 +961,10 @@ static void amx_relukan_fill_rows(
             int32_t i_end = (int32_t)i_end64;
             float* dst = ob + (size_t)d * K;
             for (int32_t i = i_start; i <= i_end; ++i) {
-                float si = x_min + (float)(i - k) * h;
-                float ei = x_min + (float)(i + 1) * h;
-                float p1 = ei - xv;
-                float p2 = xv - si;
-                if (p1 > 0.0f && p2 > 0.0f) {
-                    float q = 4.0f * (p1 * inv_W) * (p2 * inv_W);
+                float t1 = ((float)(i + 1) - pos) * inv_kp1;
+                float t2 = 1.0f - t1;
+                if (t1 > 0.0f && t2 > 0.0f) {
+                    float q = 4.0f * t1 * t2;
                     dst[i] = q * q;
                 }
             }
@@ -976,7 +977,7 @@ typedef struct {
     const float* x;
     float* basis;
     int32_t B, D_in, k, K, DK, chunk_b;
-    float x_min, h, inv_h, inv_W, min_pos, max_pos;
+    float x_mid, half_G, inv_h, inv_kp1, min_pos, max_pos;
 } relukan_fill_ctx_t;
 
 static void relukan_fill_worker(void* raw_ctx, size_t idx) {
@@ -987,7 +988,7 @@ static void relukan_fill_worker(void* raw_ctx, size_t idx) {
     if (b1_s > (size_t)c->B) b1_s = (size_t)c->B;
     amx_relukan_fill_rows(
         c->x, c->basis, (int32_t)b0_s, (int32_t)b1_s, c->D_in, c->k, c->K, c->DK,
-        c->x_min, c->h, c->inv_h, c->inv_W, c->min_pos, c->max_pos
+        c->x_mid, c->half_G, c->inv_h, c->inv_kp1, c->min_pos, c->max_pos
     );
 }
 #endif
@@ -1022,9 +1023,17 @@ mlx_kans_status_t mlx_kans_amx_relukan_forward(
     const float h = (float)h_d;
     const float inv_h = (float)(1.0 / h_d);
     const float inv_W = (float)(1.0 / ((double)(k + 1) * h_d));
-    if (!isfinite(h) || !(h > 0.0f) || !isfinite(inv_h) || !(inv_h > 0.0f) || !isfinite(inv_W) || !(inv_W > 0.0f)) {
+    const float x_mid = (float)(0.5 * ((double)x_min + (double)x_max));
+    const float inv_kp1 = 1.0f / (float)((int64_t)k + 1);
+    if (!isfinite(h) || !(h >= FLT_MIN) || !isfinite(inv_h) || !(inv_h >= FLT_MIN) ||
+        !isfinite(inv_W) || !(inv_W >= FLT_MIN) || !isfinite(x_mid) || !isfinite(inv_kp1)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
+    const double supp_lo_d = fmax(-(double)FLT_MAX, (double)x_min - (double)k * h_d);
+    const double supp_hi_d = fmin((double)FLT_MAX, (double)x_max + (double)k * h_d);
+    const int use_lo = isfinite((float)supp_hi_d - x_min) && isfinite(x_min - (float)supp_lo_d);
+    const float x_anchor = use_lo ? x_min : x_mid;
+    const float u_anchor = use_lo ? 0.0f : (0.5f * (float)G);
     const float min_pos = -(float)((int64_t)k + 1);
     const float max_pos = (float)((int64_t)K + 1);
 
@@ -1040,7 +1049,7 @@ mlx_kans_status_t mlx_kans_amx_relukan_forward(
                     for (int32_t o = 0; o < D_out; ++o) yb[o] += xv;
                     continue;
                 }
-                float pos = (xv - x_min) * inv_h;
+                float pos = fmaf(xv - x_anchor, inv_h, u_anchor);
                 if (!(pos > min_pos && pos < max_pos)) continue;
                 int64_t i0 = (int64_t)floor((double)pos);
                 int64_t i_start64 = (i0 > 0) ? i0 : 0;
@@ -1051,12 +1060,10 @@ mlx_kans_status_t mlx_kans_amx_relukan_forward(
                 int32_t i_end = (int32_t)i_end64;
                 const float* w_d = w_relu + (size_t)d * K * D_out;
                 for (int32_t i = i_start; i <= i_end; ++i) {
-                    float si = x_min + (float)(i - k) * h;
-                    float ei = x_min + (float)(i + 1) * h;
-                    float p1 = ei - xv;
-                    float p2 = xv - si;
-                    if (p1 > 0.0f && p2 > 0.0f) {
-                        float q = 4.0f * (p1 * inv_W) * (p2 * inv_W);
+                    float t1 = ((float)(i + 1) - pos) * inv_kp1;
+                    float t2 = 1.0f - t1;
+                    if (t1 > 0.0f && t2 > 0.0f) {
+                        float q = 4.0f * t1 * t2;
                         float rv = q * q;
                         const float* wi = w_d + (size_t)i * D_out;
                         int32_t o = 0;
@@ -1086,12 +1093,12 @@ mlx_kans_status_t mlx_kans_amx_relukan_forward(
         int32_t n_tasks = (B < 8) ? B : 8;
         int32_t chunk_b = (int32_t)(((size_t)B + (size_t)n_tasks - 1) / (size_t)n_tasks);
         size_t actual_tasks = ((size_t)B + (size_t)chunk_b - 1) / (size_t)chunk_b;
-        relukan_fill_ctx_t ctx = {x, basis, B, D_in, k, K, DK, chunk_b, x_min, h, inv_h, inv_W, min_pos, max_pos};
+        relukan_fill_ctx_t ctx = {x, basis, B, D_in, k, K, DK, chunk_b, x_anchor, u_anchor, inv_h, inv_kp1, min_pos, max_pos};
         dispatch_apply_f(actual_tasks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx, relukan_fill_worker);
     } else
 #endif
     {
-        amx_relukan_fill_rows(x, basis, 0, B, D_in, k, K, DK, x_min, h, inv_h, inv_W, min_pos, max_pos);
+        amx_relukan_fill_rows(x, basis, 0, B, D_in, k, K, DK, x_anchor, u_anchor, inv_h, inv_kp1, min_pos, max_pos);
     }
 
     amx_sgemm(B, D_out, DK, basis, w_relu, y, 0.0f);
@@ -1400,7 +1407,7 @@ static void amx_poly_fill_range(
             float u = u_buf[idx];
             float p0 = 1.0f;
             float ab_p2 = (alpha + 1.0f) + (beta + 1.0f);
-            float p1 = 0.5f * ((alpha - beta) + ab_p2 * u);
+            float p1 = fmaf(0.5f * ab_p2, u, 0.5f * (alpha - beta));
             out[0] = p0;
             out[1] = p1;
             for (int32_t n = 2; n <= degree; ++n) {
@@ -1531,13 +1538,18 @@ mlx_kans_status_t mlx_kans_amx_poly_forward(
         !isfinite(alpha) || !isfinite(beta) || !valid_base_act(base_act)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
-    if (poly_type == 2 && (alpha <= -1.0f || beta <= -1.0f)) {
-        return MLX_KANS_ERR_INVALID_ARG;
+    if (poly_type == 2) {
+        float ap1 = alpha + 1.0f;
+        float bp1 = beta + 1.0f;
+        if (alpha <= -1.0f || beta <= -1.0f ||
+            !isfinite((ap1 + bp1) + 64.0f) || !isfinite(alpha - beta)) {
+            return MLX_KANS_ERR_INVALID_ARG;
+        }
     }
     if (poly_type == 5 && alpha <= -1.0f) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
-    if (poly_type == 7 && (alpha <= -0.5f || alpha == 0.0f)) {
+    if (poly_type == 7 && (alpha <= -0.5f || alpha == 0.0f || !isfinite(2.0f * alpha + 64.0f))) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
 
@@ -2093,11 +2105,13 @@ mlx_kans_status_t mlx_kans_amx_lut_forward(
 
     const float x_mid = (float)(0.5 * ((double)x_min + (double)x_max));
     const float scale = (float)((double)(lut_size - 1) / ((double)x_max - (double)x_min));
-    if (!isfinite(x_mid) || !isfinite(scale) || !(scale > 0.0f)) {
+    if (!isfinite(x_mid) || !isfinite(scale) || !(scale >= FLT_MIN)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
-    const float half_max_u = 0.5f * (float)(lut_size - 1);
     const float max_u = (float)(lut_size - 1);
+    const int use_lo = isfinite(x_max - x_min);
+    const float x_anchor = use_lo ? x_min : x_mid;
+    const float u_anchor = use_lo ? 0.0f : (0.5f * max_u);
     const int32_t max_i = lut_size - 2;
     const size_t d_stride = (size_t)lut_size * (size_t)D_out;
 
@@ -2108,14 +2122,14 @@ mlx_kans_status_t mlx_kans_amx_lut_forward(
         size_t actual_tasks = ((size_t)B + (size_t)chunk_b - 1) / (size_t)chunk_b;
         lut_worker_ctx_t ctx = {
             x, lut, bias, y, B, D_in, D_out, lut_size, max_i, interp, chunk_b,
-            x_mid, scale, half_max_u, max_u, d_stride
+            x_anchor, scale, u_anchor, max_u, d_stride
         };
         dispatch_apply_f(actual_tasks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx, lut_rows_worker);
         return MLX_KANS_OK;
     }
 #endif
 
-    amx_lut_rows(x, lut, bias, y, 0, B, D_in, D_out, lut_size, x_mid, scale, half_max_u, max_u, max_i, d_stride, interp);
+    amx_lut_rows(x, lut, bias, y, 0, B, D_in, D_out, lut_size, x_anchor, scale, u_anchor, max_u, max_i, d_stride, interp);
     return MLX_KANS_OK;
 }
 

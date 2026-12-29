@@ -62,13 +62,19 @@ def _apply_base_act_mlx(x: mx.array, act_id: int) -> mx.array:
         safe_x = mx.where(neg_sat | pos_sat, zeros, x)
         return mx.where(neg_sat, zeros, mx.where(pos_sat, x, nn.silu(safe_x)))
     if act_id == 2:
-        xc = mx.where(mx.isnan(x), x, mx.clip(x, -20.0, 20.0))
-        return mx.where(mx.isnan(x), x, mx.where(x < -20.0, mx.zeros_like(x), mx.where(x > 20.0, x, nn.gelu_approx(xc))))
+        neg_sat = x < -20.0
+        pos_sat = x > 20.0
+        zeros = mx.zeros_like(x)
+        safe_x = mx.where(neg_sat | pos_sat, zeros, x)
+        return mx.where(neg_sat, zeros, mx.where(pos_sat, x, nn.gelu_approx(safe_x)))
     if act_id == 3:
         return mx.tanh(x)
     if act_id == 4:
-        # x * x preserves NaN in both forward (NaN*NaN=NaN) and backward (2*x=NaN), matching common.metal:62
-        return mx.where(mx.isnan(x), x * x, nn.relu(x))
+        # Guard safe_nan so x=NaN preserves NaN in both forward & backward (2*NaN=NaN),
+        # while x=±inf avoids 0 * grad(x*x) = 0 * (±inf) = NaN in MLX where-VJP.
+        is_nan = mx.isnan(x)
+        safe_nan = mx.where(is_nan, x, mx.zeros_like(x))
+        return mx.where(is_nan, safe_nan * safe_nan, nn.relu(x))
     if act_id == 5:
         return x
     return mx.zeros_like(x)
@@ -104,12 +110,47 @@ def _linear_combine(
     return _linear_combine_act(basis_2d, w_basis_2d, act_x, w_base, bias)
 
 
+_F32_TINY = float(np.finfo(np.float32).tiny)
+_F32_MAX = float(np.finfo(np.float32).max)
+
+
+def _anchor_params(x_min: float, x_max: float, span: float) -> tuple[float, float]:
+    """Choose exact float32 x_min anchor when (hi32 - lo32) fits in float32, else midpoint anchor."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        lo32 = np.float32(x_min)
+        hi32 = np.float32(x_max)
+        diff32 = float(np.float32(hi32 - lo32))
+    if math.isfinite(diff32):
+        return float(lo32), 0.0
+    return float(np.float32(0.5 * (float(lo32) + float(hi32)))), float(np.float32(0.5 * span))
+
+
+def _relu_anchor_params(x_min: float, x_max: float, G: int, k: int) -> tuple[float, float]:
+    """Choose float32 x_min anchor only when the full ReLU-KAN active support fits in float32 without overflow."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        lo32 = np.float32(float(x_min))
+        hi32 = np.float32(float(x_max))
+        lo32_f = float(lo32)
+        hi32_f = float(hi32)
+        h = (hi32_f - lo32_f) / float(G)
+        supp_lo = max(-_F32_MAX, lo32_f - float(k) * h)
+        supp_hi = min(_F32_MAX, hi32_f + float(k) * h)
+        hi_diff = float(np.float32(np.float32(supp_hi) - lo32))
+        lo_diff = float(np.float32(lo32 - np.float32(supp_lo)))
+    if math.isfinite(hi_diff) and math.isfinite(lo_diff):
+        return lo32_f, 0.0
+    return float(np.float32(0.5 * (lo32_f + hi32_f))), float(np.float32(0.5 * float(G)))
+
+
 @lru_cache(maxsize=128)
 def _cached_relu_params(x_min: float, x_max: float, G: int, k: int) -> mx.array:
     K = G + k
-    h = (x_max - x_min) / float(G)
+    lo32 = float(np.float32(float(x_min)))
+    hi32 = float(np.float32(float(x_max)))
+    x_anchor, u_anchor = _relu_anchor_params(lo32, hi32, G, k)
+    h = (hi32 - lo32) / float(G)
     inv_W = 1.0 / ((k + 1) * h)
-    return mx.array([x_min, h, 1.0 / h, inv_W, float(K)], dtype=mx.float32)
+    return mx.array([x_anchor, u_anchor, 1.0 / h, inv_W, float(K)], dtype=mx.float32)
 
 
 @lru_cache(maxsize=128)
@@ -139,9 +180,11 @@ def _cached_im2col_1d_bwd_cfg(L: int, L_out: int, k: int, stride: int, pad: int,
 
 @lru_cache(maxsize=128)
 def _cached_lut_params(x_min: float, x_max: float, L: int) -> mx.array:
-    x_mid = 0.5 * (float(x_min) + float(x_max))
-    scale = float(L - 1) / (float(x_max) - float(x_min))
-    return mx.array([x_mid, scale], dtype=mx.float32)
+    lo32 = float(np.float32(float(x_min)))
+    hi32 = float(np.float32(float(x_max)))
+    x_anchor, u_anchor = _anchor_params(lo32, hi32, float(L - 1))
+    scale = float(L - 1) / (hi32 - lo32)
+    return mx.array([x_anchor, scale, u_anchor], dtype=mx.float32)
 
 
 @lru_cache(maxsize=256)
@@ -154,19 +197,20 @@ def _validate_f32_relu_range(x_min: float, x_max: float, G: int, k: int) -> None
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         lo32 = float(np.float32(lo))
         hi32 = float(np.float32(hi))
-        h_d = (hi - lo) / float(G)
+        h_d = (hi32 - lo32) / float(G) if hi32 > lo32 else 0.0
         h32 = float(np.float32(h_d))
         inv_h32 = float(np.float32(1.0 / h_d)) if h_d > 0.0 else float("inf")
         inv_w32 = float(np.float32(1.0 / ((k + 1) * h_d))) if h_d > 0.0 else float("inf")
     if not (
         math.isfinite(lo32)
         and math.isfinite(hi32)
+        and hi32 > lo32
         and math.isfinite(h32)
-        and h32 > 0.0
+        and h32 >= _F32_TINY
         and math.isfinite(inv_h32)
-        and inv_h32 > 0.0
+        and inv_h32 >= _F32_TINY
         and math.isfinite(inv_w32)
-        and inv_w32 > 0.0
+        and inv_w32 >= _F32_TINY
     ):
         raise ValueError(
             f"ReLU-KAN grid range ({x_min}, {x_max}) with G={G}, k={k} is not representable in float32."
@@ -183,15 +227,15 @@ def _validate_f32_lut_range(x_min: float, x_max: float, L: int) -> None:
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         lo32 = float(np.float32(lo))
         hi32 = float(np.float32(hi))
-        x_mid32 = float(np.float32(0.5 * (lo + hi)))
-        scale32 = float(np.float32(float(L - 1) / (hi - lo)))
+        x_mid32 = float(np.float32(0.5 * (lo32 + hi32)))
+        scale32 = float(np.float32(float(L - 1) / (hi32 - lo32))) if hi32 > lo32 else float("inf")
     if not (
         math.isfinite(lo32)
         and math.isfinite(hi32)
         and hi32 > lo32
         and math.isfinite(x_mid32)
         and math.isfinite(scale32)
-        and scale32 > 0.0
+        and scale32 >= _F32_TINY
     ):
         raise ValueError(
             f"LUT range ({x_min}, {x_max}) with L={L} is not representable in float32."
@@ -201,25 +245,41 @@ def _validate_f32_lut_range(x_min: float, x_max: float, L: int) -> None:
 @lru_cache(maxsize=256)
 def _validate_f32_poly_params(poly_id: int, alpha: float, beta: float) -> None:
     with np.errstate(over="ignore", invalid="ignore"):
-        a32 = float(np.float32(float(alpha)))
-        b32 = float(np.float32(float(beta)))
-    if not (math.isfinite(a32) and math.isfinite(b32)):
+        a32 = np.float32(float(alpha))
+        b32 = np.float32(float(beta))
+        a_f = float(a32)
+        b_f = float(b32)
+    if not (math.isfinite(a_f) and math.isfinite(b_f)):
         raise ValueError(f"alpha ({alpha}) and beta ({beta}) must be finite in float32.")
-    if poly_id == 2 and not (a32 > -1.0 and b32 > -1.0):
-        raise ValueError(f"Jacobi parameters must satisfy float32 alpha > -1 and beta > -1, got ({alpha}, {beta}).")
-    if poly_id == 5 and not (a32 > -1.0):
+    if poly_id == 2:
+        with np.errstate(over="ignore", invalid="ignore"):
+            ap1 = float(np.float32(a32 + np.float32(1.0)))
+            bp1 = float(np.float32(b32 + np.float32(1.0)))
+            ab_sum = float(np.float32(np.float32(ap1) + np.float32(bp1) + np.float32(64.0)))
+            ab_diff = float(np.float32(a32 - b32))
+        if not (a_f > -1.0 and b_f > -1.0 and math.isfinite(ab_sum) and math.isfinite(ab_diff)):
+            raise ValueError(
+                f"Jacobi parameters must satisfy float32 alpha > -1, beta > -1 without overflow, got ({alpha}, {beta})."
+            )
+    if poly_id == 5 and not (a_f > -1.0):
         raise ValueError(f"Laguerre parameter must satisfy float32 alpha > -1, got {alpha}.")
-    if poly_id == 7 and not (a32 > -0.5 and a32 != 0.0):
-        raise ValueError(
-            f"Gegenbauer parameter lam must satisfy float32 lam > -0.5 and lam != 0.0, got {alpha}."
-        )
+    if poly_id == 7:
+        with np.errstate(over="ignore", invalid="ignore"):
+            two_lam = float(np.float32(np.float32(2.0) * a32 + np.float32(64.0)))
+        if not (a_f > -0.5 and a_f != 0.0 and math.isfinite(two_lam)):
+            raise ValueError(
+                f"Gegenbauer parameter lam must satisfy float32 lam > -0.5 and lam != 0.0 without overflow, got {alpha}."
+            )
 
 
 def _to_mx(x: mx.array | np.ndarray) -> mx.array:
     if isinstance(x, mx.array):
         return x
-    if isinstance(x, np.ndarray) and any(s < 0 for s in x.strides):
-        x = np.ascontiguousarray(x)
+    if isinstance(x, np.ndarray):
+        if not x.dtype.isnative:
+            x = np.ascontiguousarray(x, dtype=x.dtype.newbyteorder("="))
+        elif any(s < 0 for s in x.strides):
+            x = np.ascontiguousarray(x)
     return mx.array(x)
 
 
@@ -507,13 +567,14 @@ def _make_rbf_basis_op(mode_id: int, per_in: bool, learn_grid: bool):
     def _op(x, centers, inv_scale):
         B, D_in = x.shape
         G = (centers.shape[0] // D_in) if per_in else centers.shape[0]
+        basis_dt = _promoted_dtype(x, centers, inv_scale)
         return k_fwd(
             inputs=[x, centers, inv_scale],
-            template=[("T", x.dtype), ("MODE", mode_id), ("PER_IN", int(per_in))],
+            template=[("T", basis_dt), ("MODE", mode_id), ("PER_IN", int(per_in))],
             grid=(D_in, B, 1),
             threadgroup=choose_tg_2d(D_in, B),
             output_shapes=[(B, D_in, G)],
-            output_dtypes=[x.dtype],
+            output_dtypes=[basis_dt],
         )[0]
 
     @_op.vjp
@@ -567,13 +628,14 @@ def _make_rbf_basis_act_op(mode_id: int, per_in: bool, learn_grid: bool, act_id:
     def _op(x, centers, inv_scale):
         B, D_in = x.shape
         G = (centers.shape[0] // D_in) if per_in else centers.shape[0]
+        basis_dt = _promoted_dtype(x, centers, inv_scale)
         basis, act_x = k_fwd(
             inputs=[x, centers, inv_scale],
-            template=[("T", x.dtype), ("MODE", mode_id), ("PER_IN", int(per_in)), ("ACT", act_id)],
+            template=[("T", basis_dt), ("MODE", mode_id), ("PER_IN", int(per_in)), ("ACT", act_id)],
             grid=(D_in, B, 1),
             threadgroup=choose_tg_2d(D_in, B),
             output_shapes=[(B, D_in, G), (B, D_in)],
-            output_dtypes=[x.dtype, x.dtype],
+            output_dtypes=[basis_dt, basis_dt],
         )
         return basis, act_x
 
@@ -624,7 +686,9 @@ def _make_rbf_fused_op(mode_id: int, act_id: int, has_bias: bool, per_in: bool, 
     def _op(x, centers, inv_scale, w_rbf, w_base, bias):
         B, _ = x.shape
         D_out = w_rbf.shape[2]
-        out_dt = _promoted_dtype(x, w_rbf, w_base if act_id > 0 else None, bias if has_bias else None)
+        out_dt = _promoted_dtype(
+            x, centers, inv_scale, w_rbf, w_base if act_id > 0 else None, bias if has_bias else None
+        )
         gx = (D_out + 3) // 4
         return k_fwd(
             inputs=[x, centers, inv_scale, w_rbf, w_base, bias],
@@ -700,7 +764,9 @@ def rbf_kan(
     act_id = act_id_val if w_base is not None else 0
     has_bias = bias is not None
     if B == 0:
-        out_dt = _promoted_dtype(x2, w_rbf, w_base if act_id > 0 else None, bias if has_bias else None)
+        out_dt = _promoted_dtype(
+            x2, centers, inv_scale, w_rbf, w_base if act_id > 0 else None, bias if has_bias else None
+        )
         return _restore_leading(mx.zeros((0, D_out), dtype=out_dt), orig)
     c_flat = centers.reshape(-1)
     s_flat = inv_scale.reshape(-1)

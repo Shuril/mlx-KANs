@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -25,28 +26,41 @@ from .kernels import (
     wav_kan,
 )
 from .kernels.functional import (
+    _F32_TINY,
     POLY_TYPE_MAP,
     _apply_base_act_mlx,
     _promoted_dtype,
+    _relu_anchor_params,
     _validate_f32_lut_range,
     _validate_f32_poly_params,
     _validate_f32_relu_range,
 )
 
 
+def _require_int(v: Any, name: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, numbers.Integral):
+        raise ValueError(f"{name} must be an int, got {type(v).__name__}.")  # noqa: TRY004
+    return int(v)
+
+
 def _ensure_mx(x: mx.array | np.ndarray) -> mx.array:
     if isinstance(x, np.ndarray):
-        if any(s < 0 for s in x.strides):
+        if not x.dtype.isnative:
+            x = np.ascontiguousarray(x, dtype=x.dtype.newbyteorder("="))
+        elif any(s < 0 for s in x.strides):
             x = np.ascontiguousarray(x)
         return mx.array(x)
     return x
 
 
 def _infer_layer_dtype(module: nn.Module) -> mx.Dtype:
-    flat_params: Any = tree_flatten(module.parameters())
-    for _, param in flat_params:
-        if isinstance(param, mx.array) and mx.issubdtype(param.dtype, mx.floating):
-            return param.dtype
+    for tree in (module.trainable_parameters(), module.parameters()):
+        flat_params: Any = tree_flatten(tree)
+        for name, param in flat_params:
+            if name == "grid" or name.endswith(".grid"):
+                continue
+            if isinstance(param, mx.array) and mx.issubdtype(param.dtype, mx.floating):
+                return param.dtype
     return mx.float32
 
 
@@ -90,7 +104,7 @@ def _opt_f32_nps(*arrs: mx.array | None) -> list[Any]:
         if a is None:
             casted.append(None)
         elif isinstance(a, mx.array):
-            a32 = a if a.dtype == mx.float32 else a.astype(mx.float32)
+            a32 = a if a.dtype == mx.float32 else a.astype(mx.float32, stream=mx.cpu)
             casted.append(a32)
             to_eval.append(a32)
         else:
@@ -99,19 +113,51 @@ def _opt_f32_nps(*arrs: mx.array | None) -> list[Any]:
         try:
             mx.eval(*to_eval)
         except Exception as exc:
-            raise RuntimeError(
-                "AMX / native C backend is inference-only and cannot be used inside "
-                "MLX autograd transformations (grad / value_and_grad). "
-                "Use backend='auto' or 'metal' for training."
-            ) from exc
+            if native._is_transform_eval_error(exc):
+                raise RuntimeError(
+                    "AMX / native C backend is inference-only and cannot be used inside "
+                    "MLX autograd transformations (grad / value_and_grad). "
+                    "Use backend='auto' or 'metal' for training."
+                ) from exc
+            raise
     out: list[np.ndarray | None] = []
     for a in casted:
         if a is None:
             out.append(None)
         else:
             np_a = np.asarray(a, dtype=np.float32)
-            out.append(np_a if (np_a.dtype == np.float32 and np_a.flags.c_contiguous) else np.ascontiguousarray(np_a, dtype=np.float32))
+            out.append(
+                np_a
+                if (np_a.dtype == np.float32 and np_a.flags.c_contiguous and np_a.flags.aligned)
+                else np.array(np_a, dtype=np.float32, order="C", copy=True)
+            )
     return out
+
+
+_F32_FTZ_SCALE = 1.8446744073709552e19  # 2^64 (prevents Metal GPU subnormal FTZ)
+_F32_FTZ_INV_SCALE = 5.421010862427522e-20  # 2^-64
+_F32_SUB_P64 = 2.5849394142282115e-26  # 2^(-149 + 64)
+
+
+def _scale_p64_mlx(v: mx.array) -> mx.array:
+    bits = v.view(mx.uint32)
+    exp = (bits >> 23) & 0xFF
+    mant = bits & 0x7FFFFF
+    is_sub = (exp == 0) & (mant != 0)
+    mag = mant.astype(mx.float32) * _F32_SUB_P64
+    sub_scaled = mx.where((bits & 0x80000000) != 0, -mag, mag)
+    return mx.where(is_sub, sub_scaled, v * _F32_FTZ_SCALE)
+
+
+def _rbf_scaled_diff_mlx(x: mx.array, centers: mx.array, inv_scale: mx.array) -> mx.array:
+    out_dt = _promoted_dtype(x, centers, inv_scale)
+    x32 = x.astype(mx.float32)
+    c32 = centers.astype(mx.float32)
+    s32 = inv_scale.astype(mx.float32)
+    pre = (mx.abs(s32) > 1e20) & (mx.abs(c32) < 1e15)
+    u_std = (x32 - c32) * s32
+    u_pre = (_scale_p64_mlx(x32) - _scale_p64_mlx(c32)) * (s32 * _F32_FTZ_INV_SCALE)
+    return mx.where(pre, u_pre, u_std).astype(out_dt)
 
 
 def _make_uniform_grid(
@@ -128,13 +174,13 @@ def _make_uniform_grid(
         ext_lo32 = float(np.float32(ext_lo))
         ext_hi32 = float(np.float32(ext_hi))
         h32 = float(np.float32(h))
-    if not (math.isfinite(ext_lo32) and math.isfinite(ext_hi32) and math.isfinite(h32) and h32 > 0.0):
+    if not (math.isfinite(ext_lo32) and math.isfinite(ext_hi32) and math.isfinite(h32) and h32 >= _F32_TINY):
         raise ValueError(
             f"BSpline grid_range ({lo}, {hi}) with grid_size={grid_size}, spline_order={spline_order} "
             f"overflows or underflows float32."
         )
     knots_np = np.linspace(ext_lo, ext_hi, grid_size + 2 * spline_order + 1, dtype=np.float64).astype(np.float32)
-    if not (np.all(np.isfinite(knots_np)) and np.all(np.diff(knots_np) > 0)):
+    if not (np.all(np.isfinite(knots_np)) and np.all(knots_np[1:] > knots_np[:-1])):
         raise ValueError(
             f"BSpline grid_range ({lo}, {hi}) with grid_size={grid_size}, spline_order={spline_order} "
             f"cannot form strictly increasing float32 knots."
@@ -160,6 +206,31 @@ def _amx_no_grad_barrier_vjp(primals, cotangent, output):
         "AMX backend is inference-only and does not support MLX autograd. "
         "Use backend='auto' or 'metal' for training."
     )
+
+
+def _amx_return_with_barrier(
+    x: mx.array | np.ndarray,
+    param: mx.array,
+    y_np: np.ndarray,
+    *extra_params: mx.array | None,
+) -> mx.array | np.ndarray:
+    if isinstance(x, np.ndarray):
+        return y_np
+    x_mx = _ensure_mx(x)
+    x_dt = x_mx if mx.issubdtype(x_mx.dtype, mx.floating) else mx.array(0.0, dtype=mx.float32)
+    out_dt = _promoted_dtype(x_dt, param, *extra_params)
+    x_barrier = x_mx.astype(mx.float32, stream=mx.cpu) if x_mx.dtype == mx.float64 else x_mx
+    p0 = param.reshape(-1)[:1]
+    anchor = mx.sum(p0.astype(mx.float32, stream=mx.cpu) if param.dtype == mx.float64 else p0.astype(mx.float32))
+    for p in extra_params:
+        if isinstance(p, mx.array):
+            p1 = p.reshape(-1)[:1]
+            p32 = p1.astype(mx.float32, stream=mx.cpu) if p.dtype == mx.float64 else p1.astype(mx.float32)
+            anchor = anchor + mx.sum(p32)
+    if out_dt == mx.float64:
+        out32 = cast(mx.array, _amx_no_grad_barrier(x_barrier, anchor, mx.array(y_np, dtype=mx.float32)))
+        return out32.astype(mx.float64, stream=mx.cpu)
+    return cast(mx.array, _amx_no_grad_barrier(x_barrier, anchor, mx.array(y_np, dtype=out_dt)))
 
 
 _VALID_LAYER_BACKENDS = ("auto", "metal", "gemm", "fused", "amx")
@@ -209,12 +280,14 @@ class KANLayerBase(nn.Module):
 
     def __init__(self, in_features: int, out_features: int):
         super().__init__()
-        if int(in_features) < 1 or int(out_features) < 1:
+        in_f = _require_int(in_features, "in_features")
+        out_f = _require_int(out_features, "out_features")
+        if in_f < 1 or out_f < 1:
             raise ValueError(
                 f"in_features and out_features must be >= 1, got ({in_features}, {out_features})."
             )
-        self.in_features = int(in_features)
-        self.out_features = int(out_features)
+        self.in_features = in_f
+        self.out_features = out_f
 
     def _amx_return(
         self,
@@ -223,11 +296,7 @@ class KANLayerBase(nn.Module):
         y_np: np.ndarray,
         *extra_params: mx.array | None,
     ):
-        if isinstance(x, np.ndarray):
-            return y_np
-        x_dt = x if mx.issubdtype(x.dtype, mx.floating) else mx.array(0.0, dtype=mx.float32)
-        out_dt = _promoted_dtype(x_dt, param, *extra_params)
-        return _amx_no_grad_barrier(x, param, mx.array(y_np, dtype=out_dt))
+        return _amx_return_with_barrier(x, param, y_np, *extra_params)
 
     def _prepare_edges_input(self, x: mx.array | np.ndarray) -> tuple[mx.array, tuple[int, ...]]:
         x = _ensure_mx(x)
@@ -323,17 +392,21 @@ class KANLayerBase(nn.Module):
         backend: str | None = None,
     ) -> BakedLUTKANLayer:
         """Sample edge functions into a uniform lookup table for inference."""
-        if isinstance(lut_size, bool) or not isinstance(lut_size, int):
-            raise ValueError(f"lut_size must be an int, got {type(lut_size).__name__}.")  # noqa: TRY004
-        if lut_size < 2:
-            raise ValueError(f"lut_size must be >= 2, got {lut_size}.")
+        lut_size = _require_int(lut_size, "lut_size")
+        if lut_size < 2 or lut_size > (1 << 24) + 1:
+            raise ValueError(f"lut_size must be in [2, {(1 << 24) + 1}], got {lut_size}.")
         x_min, x_max = float(x_range[0]), float(x_range[1])
-        if not (math.isfinite(x_min) and math.isfinite(x_max) and x_max > x_min):
-            raise ValueError(f"x_range must be finite with x_max > x_min, got {x_range}.")
+        _validate_f32_lut_range(x_min, x_max, lut_size)
+        if interp not in ("linear", "cubic"):
+            raise ValueError(f"Unknown interp '{interp}'. Use 'linear' or 'cubic'.")
         if backend is None:
             backend = "amx" if getattr(self, "backend", None) == "amx" else "metal"
+        if backend not in ("metal", "auto", "amx"):
+            raise ValueError(f"Unknown backend '{backend}'. Use 'metal', 'auto', or 'amx'.")
         target_dtype = dtype if dtype is not None else _infer_layer_dtype(self)
-        t = mx.linspace(x_min, x_max, lut_size, dtype=mx.float32)
+        lo32 = float(np.float32(x_min))
+        hi32 = float(np.float32(x_max))
+        t = mx.array(np.linspace(lo32, hi32, lut_size, dtype=np.float64).astype(np.float32))
         lut = self.eval_edge_grid(t).astype(target_dtype)  # [D_in, L, D_out]
         bias = getattr(self, "bias", None)
         norm = _clone_norm(getattr(self, "norm", None), dtype=target_dtype)
@@ -358,6 +431,10 @@ class KANLayerBase(nn.Module):
         top_k: int = 3,
     ) -> list[dict[str, Any]]:
         """Fit top-k analytic symbolic expressions to edge (in_idx -> out_idx) in C."""
+        in_idx = _require_int(in_idx, "in_idx")
+        out_idx = _require_int(out_idx, "out_idx")
+        n_samples = _require_int(n_samples, "n_samples")
+        top_k = _require_int(top_k, "top_k")
         if not (0 <= in_idx < self.in_features):
             raise IndexError(f"in_idx ({in_idx}) out of range [0, {self.in_features}).")
         if not (0 <= out_idx < self.out_features):
@@ -369,7 +446,7 @@ class KANLayerBase(nn.Module):
             raise ValueError(f"n_samples must be >= 4, got {n_samples}.")
         if top_k < 1:
             raise ValueError(f"top_k must be >= 1, got {top_k}.")
-        t = mx.linspace(float(x_range[0]), float(x_range[1]), n_samples, dtype=mx.float32)
+        t = mx.array(np.linspace(lo, hi, n_samples, dtype=np.float64).astype(np.float32))
         edges = self.eval_edge_grid(t)
         y_edge = edges[in_idx, :, out_idx]
         mx.eval(t, y_edge)
@@ -427,6 +504,8 @@ class BSplineKANLayer(KANLayerBase):
     ):
         super().__init__(in_features, out_features)
         _validate_layer_args(base_activation, backend)
+        grid_size = _require_int(grid_size, "grid_size")
+        spline_order = _require_int(spline_order, "spline_order")
         if grid_size < 1:
             raise ValueError(f"grid_size must be >= 1, got {grid_size}.")
         if spline_order < 1 or spline_order > 15:
@@ -434,8 +513,8 @@ class BSplineKANLayer(KANLayerBase):
         lo, hi = float(grid_range[0]), float(grid_range[1])
         if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
             raise ValueError(f"grid_range must be finite with hi > lo, got {grid_range}.")
-        self.grid_size = int(grid_size)
-        self.spline_order = int(spline_order)
+        self.grid_size = grid_size
+        self.spline_order = spline_order
         self.grid_range = grid_range
         self.base_activation = base_activation
         self.use_bias = bool(use_bias)
@@ -532,9 +611,17 @@ class BSplineKANLayer(KANLayerBase):
         x2 = x.reshape(-1, self.in_features).astype(mx.float32)
         if x2.shape[0] == 0:
             raise ValueError("update_grid requires at least 1 sample (got empty batch).")
-        if not (math.isfinite(float(grid_eps)) and math.isfinite(float(margin)) and math.isfinite(float(ridge_lambda)) and float(ridge_lambda) >= 0.0):
+        if not (
+            math.isfinite(float(grid_eps))
+            and 0.0 <= float(grid_eps) <= 1.0
+            and math.isfinite(float(margin))
+            and float(margin) >= 0.0
+            and math.isfinite(float(ridge_lambda))
+            and float(ridge_lambda) >= 0.0
+        ):
             raise ValueError(
-                f"grid_eps ({grid_eps}), margin ({margin}), and ridge_lambda ({ridge_lambda}) must be finite with ridge_lambda >= 0."
+                f"grid_eps ({grid_eps}) must be in [0, 1], margin ({margin}) >= 0, "
+                f"and ridge_lambda ({ridge_lambda}) >= 0 (all finite)."
             )
         old_basis = self._eval_basis(x2)
         y_spl = mx.transpose(mx.matmul(mx.transpose(old_basis, (1, 0, 2)), self.w_spl.astype(mx.float32)), (1, 0, 2))
@@ -558,22 +645,34 @@ class BSplineKANLayer(KANLayerBase):
         ridge_lambda: float = 1e-5,
     ) -> None:
         """Refine B-spline grid to higher resolution (coarse-to-fine KAN training!)."""
-        if isinstance(new_grid_size, bool) or not isinstance(new_grid_size, int):
-            raise ValueError(f"new_grid_size must be an int, got {type(new_grid_size).__name__}.")  # noqa: TRY004
+        new_grid_size = _require_int(new_grid_size, "new_grid_size")
         if new_grid_size <= self.grid_size:
             raise ValueError(f"new_grid_size ({new_grid_size}) must exceed current grid_size ({self.grid_size}).")
-        if not (math.isfinite(float(grid_eps)) and math.isfinite(float(margin)) and math.isfinite(float(ridge_lambda)) and float(ridge_lambda) >= 0.0):
+        if not (
+            math.isfinite(float(grid_eps))
+            and 0.0 <= float(grid_eps) <= 1.0
+            and math.isfinite(float(margin))
+            and float(margin) >= 0.0
+            and math.isfinite(float(ridge_lambda))
+            and float(ridge_lambda) >= 0.0
+        ):
             raise ValueError(
-                f"grid_eps ({grid_eps}), margin ({margin}), and ridge_lambda ({ridge_lambda}) must be finite with ridge_lambda >= 0."
+                f"grid_eps ({grid_eps}) must be in [0, 1], margin ({margin}) >= 0, "
+                f"and ridge_lambda ({ridge_lambda}) >= 0 (all finite)."
             )
         if x is None:
             k = self.spline_order
             G = self.grid_size
-            lo = self.grid[:, k]
-            hi = self.grid[:, G + k]
+            mx.eval(self.grid)
+            grid_np = np.asarray(self.grid, dtype=np.float32)
+            lo64 = grid_np[:, k].astype(np.float64)
+            hi64 = grid_np[:, G + k].astype(np.float64)
             n_pts = max(128, new_grid_size * 16)
-            u = mx.linspace(0.0, 1.0, n_pts, dtype=mx.float32)[:, None]
-            x2 = lo[None, :] + u * (hi - lo)[None, :]
+            u64 = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)[:, None]
+            x2_np = (lo64[None, :] * (1.0 - u64) + hi64[None, :] * u64).astype(np.float32)
+            x2_np[0] = grid_np[:, k]
+            x2_np[-1] = grid_np[:, G + k]
+            x2 = mx.array(x2_np)
             grid_eps = 1.0
             margin = 0.0
         else:
@@ -622,12 +721,13 @@ class FastKANLayer(KANLayerBase):
     ):
         super().__init__(in_features, out_features)
         _validate_layer_args(base_activation, backend)
+        num_grids = _require_int(num_grids, "num_grids")
         if num_grids < 1:
             raise ValueError(f"num_grids must be >= 1, got {num_grids}.")
         lo, hi = float(grid_range[0]), float(grid_range[1])
         if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
             raise ValueError(f"grid_range must be finite with hi > lo, got {grid_range}.")
-        self.num_grids = int(num_grids)
+        self.num_grids = num_grids
         self.base_activation = base_activation
         self.learn_grid = bool(learn_grid)
         self.per_input_grid = bool(per_input_grid)
@@ -639,15 +739,23 @@ class FastKANLayer(KANLayerBase):
         inv_h = 1.0 / h
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             inv_h32 = float(np.float32(inv_h))
-        if not (math.isfinite(inv_h32) and inv_h32 > 0.0):
-            raise ValueError(f"FastKAN grid_range ({lo}, {hi}) with num_grids={num_grids} overflows float32.")
+        if not (math.isfinite(inv_h32) and inv_h32 >= _F32_TINY):
+            raise ValueError(f"FastKAN grid_range ({lo}, {hi}) with num_grids={num_grids} overflows or underflows normal float32.")
         if num_grids == 1:
             c1d = mx.array([0.5 * (lo + hi)], dtype=dtype)
         else:
-            c1d = mx.linspace(lo, hi, num_grids, dtype=dtype)
+            c1d_np = np.linspace(lo, hi, num_grids, dtype=np.float64).astype(np.float32)
+            c1d = mx.array(c1d_np).astype(dtype)
         s1d = mx.full((num_grids,), inv_h, dtype=dtype)
         if not bool(mx.all(mx.isfinite(c1d)).item() and mx.all(mx.isfinite(s1d)).item()):
             raise ValueError(f"FastKAN grid_range ({lo}, {hi}) with num_grids={num_grids} overflows dtype {dtype}.")
+        if num_grids > 1:
+            c_chk = np.asarray(c1d if c1d.dtype == mx.float32 else c1d.astype(mx.float32))
+            if not bool(np.all(c_chk[1:] > c_chk[:-1])):
+                raise ValueError(
+                    f"FastKAN grid_range ({lo}, {hi}) with num_grids={num_grids} "
+                    f"cannot form strictly increasing centers in dtype {dtype}."
+                )
         if per_input_grid:
             self.centers = mx.array(mx.broadcast_to(c1d[None, :], (in_features, num_grids)))
             self.inv_scale = mx.array(mx.broadcast_to(s1d[None, :], (in_features, num_grids)))
@@ -673,7 +781,10 @@ class FastKANLayer(KANLayerBase):
         if self.backend == "amx":
             norm_w = getattr(self.norm, "weight", None) if self.norm is not None else None
             norm_b = getattr(self.norm, "bias", None) if self.norm is not None else None
-            return self._amx_return(x, self.w_rbf, self.forward_amx(x), self.w_base, self.bias, norm_w, norm_b)
+            return self._amx_return(
+                x, self.w_rbf, self.forward_amx(x),
+                self.centers, self.inv_scale, self.w_base, self.bias, norm_w, norm_b,
+            )
         x = _ensure_mx(x)
         if self.norm is not None:
             if not mx.issubdtype(x.dtype, mx.floating):
@@ -697,16 +808,18 @@ class FastKANLayer(KANLayerBase):
         if self.norm is not None:
             x_mx = _ensure_mx(x)
             if x_mx.dtype != mx.float32:
-                x_mx = x_mx.astype(mx.float32)
+                x_mx = x_mx.astype(mx.float32, stream=mx.cpu)
             x = self.norm(x_mx)
             try:
                 mx.eval(x)
             except Exception as exc:
-                raise RuntimeError(
-                    "AMX / native C backend is inference-only and cannot be used inside "
-                    "MLX autograd transformations (grad / value_and_grad). "
-                    "Use backend='auto' or 'metal' for training."
-                ) from exc
+                if native._is_transform_eval_error(exc):
+                    raise RuntimeError(
+                        "AMX / native C backend is inference-only and cannot be used inside "
+                        "MLX autograd transformations (grad / value_and_grad). "
+                        "Use backend='auto' or 'metal' for training."
+                    ) from exc
+                raise
         centers, inv_scale, w_rbf, w_base, bias = _opt_f32_nps(
             self.centers, self.inv_scale, self.w_rbf, self.w_base, self.bias
         )
@@ -723,9 +836,9 @@ class FastKANLayer(KANLayerBase):
             out_dt = _promoted_dtype(t, self.centers, self.inv_scale, self.w_rbf, self.w_base)
             return mx.zeros((self.in_features, 0, self.out_features), dtype=out_dt)
         if self.per_input_grid:
-            u = (t[None, :, None] - self.centers[:, None, :]) * self.inv_scale[:, None, :]  # [D_in, L, G]
+            u = _rbf_scaled_diff_mlx(t[None, :, None], self.centers[:, None, :], self.inv_scale[:, None, :])  # [D_in, L, G]
         else:
-            u = (t[:, None] - self.centers[None, :]) * self.inv_scale[None, :]  # [L, G]
+            u = _rbf_scaled_diff_mlx(t[:, None], self.centers[None, :], self.inv_scale[None, :])  # [L, G]
             u = mx.broadcast_to(u[None, :, :], (self.in_features, L, self.num_grids))
         if self._mode == "gaussian":
             phi = mx.where(mx.isnan(u), u, mx.exp(-mx.minimum(u * u, 88.0)))
@@ -749,9 +862,9 @@ class FastKANLayer(KANLayerBase):
             )
         x_in = self.norm(x2) if self.norm is not None else x2
         if self.per_input_grid:
-            u = (x_in[:, :, None] - self.centers[None, :, :]) * self.inv_scale[None, :, :]
+            u = _rbf_scaled_diff_mlx(x_in[:, :, None], self.centers[None, :, :], self.inv_scale[None, :, :])
         else:
-            u = (x_in[:, :, None] - self.centers[None, None, :]) * self.inv_scale[None, None, :]
+            u = _rbf_scaled_diff_mlx(x_in[:, :, None], self.centers[None, None, :], self.inv_scale[None, None, :])
         if self._mode == "gaussian":
             phi = mx.where(mx.isnan(u), u, mx.exp(-mx.minimum(u * u, 88.0)))
         else:
@@ -789,14 +902,16 @@ class ReLUKANLayer(KANLayerBase):
     ):
         super().__init__(in_features, out_features)
         _validate_layer_args(base_activation, backend)
+        grid_size = _require_int(grid_size, "grid_size")
+        k = _require_int(k, "k")
         if grid_size < 1:
             raise ValueError(f"grid_size must be >= 1, got {grid_size}.")
         if k < 1:
             raise ValueError(f"k must be >= 1, got {k}.")
         lo, hi = float(grid_range[0]), float(grid_range[1])
-        _validate_f32_relu_range(lo, hi, int(grid_size), int(k))
-        self.grid_size = int(grid_size)
-        self.k = int(k)
+        _validate_f32_relu_range(lo, hi, grid_size, k)
+        self.grid_size = grid_size
+        self.k = k
         self.grid_range = grid_range
         self.base_activation = base_activation
         self.backend = backend
@@ -843,11 +958,18 @@ class ReLUKANLayer(KANLayerBase):
         if L == 0:
             return mx.zeros((self.in_features, 0, self.out_features), dtype=out_dt)
         K = self.grid_size + self.k
-        lo, hi = self.grid_range
-        inv_h = float(self.grid_size) / (hi - lo)
+        lo32 = float(np.float32(float(self.grid_range[0])))
+        hi32 = float(np.float32(float(self.grid_range[1])))
+        x_anchor, u_anchor = _relu_anchor_params(lo32, hi32, self.grid_size, self.k)
+        inv_h = float(self.grid_size) / (hi32 - lo32)
         inv_kp1 = 1.0 / float(self.k + 1)
         idx = mx.arange(K, dtype=mx.float32)
-        pos = (t.astype(mx.float32) - lo) * inv_h
+        t32 = t.astype(mx.float32)
+        if inv_h > 1e20 and abs(x_anchor) < 1e15:
+            anchor_s = float(np.float32(x_anchor)) * _F32_FTZ_SCALE
+            pos = (_scale_p64_mlx(t32) - anchor_s) * (inv_h * _F32_FTZ_INV_SCALE) + u_anchor
+        else:
+            pos = (t32 - x_anchor) * inv_h + u_anchor
         in_support = (pos > float(-(self.k + 1))) & (pos < float(K + 1))
         pos_safe = mx.where(in_support, pos, 0.0)
         t1 = nn.relu((idx[None, :] + 1.0) - pos_safe[:, None]) * inv_kp1
@@ -869,11 +991,18 @@ class ReLUKANLayer(KANLayerBase):
                 mx.zeros((0, self.out_features, self.in_features), dtype=out_dt), orig
             )
         K = self.grid_size + self.k
-        lo, hi = self.grid_range
-        inv_h = float(self.grid_size) / (hi - lo)
+        lo32 = float(np.float32(float(self.grid_range[0])))
+        hi32 = float(np.float32(float(self.grid_range[1])))
+        x_anchor, u_anchor = _relu_anchor_params(lo32, hi32, self.grid_size, self.k)
+        inv_h = float(self.grid_size) / (hi32 - lo32)
         inv_kp1 = 1.0 / float(self.k + 1)
         idx = mx.arange(K, dtype=mx.float32)
-        pos = (x2.astype(mx.float32) - lo) * inv_h
+        x32 = x2.astype(mx.float32)
+        if inv_h > 1e20 and abs(x_anchor) < 1e15:
+            anchor_s = float(np.float32(x_anchor)) * _F32_FTZ_SCALE
+            pos = (_scale_p64_mlx(x32) - anchor_s) * (inv_h * _F32_FTZ_INV_SCALE) + u_anchor
+        else:
+            pos = (x32 - x_anchor) * inv_h + u_anchor
         in_support = (pos > float(-(self.k + 1))) & (pos < float(K + 1))
         pos_safe = mx.where(in_support, pos, 0.0)
         t1 = nn.relu((idx[None, None, :] + 1.0) - pos_safe[:, :, None]) * inv_kp1
@@ -906,6 +1035,7 @@ class _PolyKANBase(KANLayerBase):
     ):
         super().__init__(in_features, out_features)
         _validate_layer_args(base_activation, backend)
+        degree = _require_int(degree, "degree")
         if degree < 1 or degree > 32:
             raise ValueError(f"degree must be in [1, 32], got {degree}.")
         if poly_type not in POLY_TYPE_MAP:
@@ -914,7 +1044,7 @@ class _PolyKANBase(KANLayerBase):
         eff_alpha = 0.0 if poly_type == "legendre" else float(alpha)
         eff_beta = 0.0 if poly_type == "legendre" else float(beta)
         _validate_f32_poly_params(poly_id, eff_alpha, eff_beta)
-        self.degree = int(degree)
+        self.degree = degree
         self.poly_type = poly_type
         self.alpha = float(alpha)
         self.beta = float(beta)
@@ -992,7 +1122,7 @@ class _PolyKANBase(KANLayerBase):
             if deg >= 1:
                 da, db = float(alpha), float(beta)
                 dab = da + db
-                p1 = 0.5 * ((da - db) + (dab + 2.0) * u)
+                p1 = float(0.5 * (da - db)) + float(0.5 * (dab + 2.0)) * u
                 terms.append(p1)
                 for n in range(2, deg + 1):
                     fn = float(n)
@@ -1145,6 +1275,7 @@ class ChebyKANLayer(_PolyKANBase):
         backend: str = "auto",
         dtype: mx.Dtype = mx.float32,
     ):
+        kind = _require_int(kind, "kind")
         if kind not in (1, 2):
             raise ValueError(f"ChebyKANLayer kind must be 1 or 2, got {kind}.")
         poly_type = "cheby1" if kind == 1 else "cheby2"
@@ -1302,9 +1433,10 @@ class FourierKANLayer(KANLayerBase):
     ):
         super().__init__(in_features, out_features)
         _validate_layer_args(base_activation, backend)
+        grid_size = _require_int(grid_size, "grid_size")
         if grid_size < 1:
             raise ValueError(f"grid_size must be >= 1, got {grid_size}.")
-        self.grid_size = int(grid_size)
+        self.grid_size = grid_size
         self.base_activation = base_activation
         self.backend = backend
 
@@ -1535,15 +1667,18 @@ class RationalActivation(nn.Module):
         dtype: mx.Dtype = mx.float32,
     ):
         super().__init__()
+        num_groups = _require_int(num_groups, "num_groups")
+        m_degree = _require_int(m_degree, "m_degree")
+        n_degree = _require_int(n_degree, "n_degree")
         if num_groups < 1 or m_degree < 1 or n_degree < 1 or m_degree > 64 or n_degree > 64:
             raise ValueError(
                 f"num_groups must be >= 1 and m_degree/n_degree must be in [1, 64], got ({num_groups}, {m_degree}, {n_degree})."
             )
         if init not in _RATIONAL_INITS:
             raise ValueError(f"Unknown rational init '{init}'. Available: {sorted(_RATIONAL_INITS)}")
-        self.num_groups = int(num_groups)
-        self.m_degree = int(m_degree)
-        self.n_degree = int(n_degree)
+        self.num_groups = num_groups
+        self.m_degree = m_degree
+        self.n_degree = n_degree
 
         if m_degree == 5 and n_degree == 4:
             a0, b0 = _RATIONAL_INITS[init]
@@ -1587,10 +1722,11 @@ class GRKANLayer(KANLayerBase):
         super().__init__(in_features, out_features)
         if backend not in _VALID_LAYER_BACKENDS:
             raise ValueError(f"Unknown backend '{backend}'. Valid: {_VALID_LAYER_BACKENDS}.")
+        num_groups = _require_int(num_groups, "num_groups")
         if num_groups < 1:
             raise ValueError(f"num_groups must be >= 1, got {num_groups}.")
-        eff_groups = min(int(num_groups), in_features)
-        while eff_groups > 1 and (in_features % eff_groups) != 0:
+        eff_groups = min(num_groups, self.in_features)
+        while eff_groups > 1 and (self.in_features % eff_groups) != 0:
             eff_groups -= 1
         self.num_groups = eff_groups
         self.backend = backend
@@ -1683,14 +1819,17 @@ class MultKANLayer(KANLayerBase):
         variant: str = "bspline",
         **kan_kwargs,
     ):
-        if int(n_add) < 0 or int(n_mult) < 0 or (int(n_add) + int(n_mult)) < 1:
+        n_add = _require_int(n_add, "n_add")
+        n_mult = _require_int(n_mult, "n_mult")
+        mult_arity = _require_int(mult_arity, "mult_arity")
+        if n_add < 0 or n_mult < 0 or (n_add + n_mult) < 1:
             raise ValueError(f"n_add ({n_add}) and n_mult ({n_mult}) must be >= 0 with n_add + n_mult >= 1.")
-        if int(mult_arity) < 2 and int(n_mult) > 0:
+        if mult_arity < 2 and n_mult > 0:
             raise ValueError(f"mult_arity must be >= 2 when n_mult > 0, got {mult_arity}.")
         super().__init__(in_features, n_add + n_mult)
-        self.n_add = int(n_add)
-        self.n_mult = int(n_mult)
-        self.mult_arity = int(mult_arity)
+        self.n_add = n_add
+        self.n_mult = n_mult
+        self.mult_arity = mult_arity
         internal_out = self.n_add + self.n_mult * self.mult_arity
         self.inner = KANLinear(in_features, internal_out, variant=variant, **kan_kwargs)
 
@@ -1802,16 +1941,18 @@ class BakedLUTKANLayer(nn.Module):
         if self.norm is not None:
             x_mx = _ensure_mx(x)
             if x_mx.dtype != mx.float32:
-                x_mx = x_mx.astype(mx.float32)
+                x_mx = x_mx.astype(mx.float32, stream=mx.cpu)
             x = self.norm(x_mx)
             try:
                 mx.eval(x)
             except Exception as exc:
-                raise RuntimeError(
-                    "AMX / native C backend is inference-only and cannot be used inside "
-                    "MLX autograd transformations (grad / value_and_grad). "
-                    "Use backend='auto' or 'metal' for training."
-                ) from exc
+                if native._is_transform_eval_error(exc):
+                    raise RuntimeError(
+                        "AMX / native C backend is inference-only and cannot be used inside "
+                        "MLX autograd transformations (grad / value_and_grad). "
+                        "Use backend='auto' or 'metal' for training."
+                    ) from exc
+                raise
         lut, bias = _opt_f32_nps(self.lut, self.bias)
         return native.amx_lut_forward(
             x, lut, bias,
@@ -1822,14 +1963,9 @@ class BakedLUTKANLayer(nn.Module):
 
     def __call__(self, x: mx.array | np.ndarray) -> mx.array | np.ndarray:
         if self.backend == "amx":
-            y_np = self.forward_amx(x)
-            if isinstance(x, np.ndarray):
-                return y_np
-            x_dt = x if mx.issubdtype(x.dtype, mx.floating) else mx.array(0.0, dtype=mx.float32)
             norm_w = getattr(self.norm, "weight", None) if self.norm is not None else None
             norm_b = getattr(self.norm, "bias", None) if self.norm is not None else None
-            out_dt = _promoted_dtype(x_dt, self.lut, self.bias, norm_w, norm_b)
-            return cast(mx.array, _amx_no_grad_barrier(x, self.lut, mx.array(y_np, dtype=out_dt)))
+            return _amx_return_with_barrier(x, self.lut, self.forward_amx(x), self.bias, norm_w, norm_b)
         if self.norm is not None:
             x = _ensure_mx(x)
             if not mx.issubdtype(x.dtype, mx.floating):
@@ -1845,12 +1981,30 @@ class BakedLUTKANLayer(nn.Module):
         )
 
 
+def _make_cheby1(in_f: int, out_f: int, **kw: Any) -> ChebyKANLayer:
+    if "kind" in kw:
+        kind = kw.pop("kind")
+        if isinstance(kind, bool) or kind != 1:
+            raise ValueError(f"variant='cheby1' requires kind=1, got kind={kind!r}.")
+    return ChebyKANLayer(in_f, out_f, kind=1, **kw)
+
+
 def _make_cheby2(in_f: int, out_f: int, **kw: Any) -> ChebyKANLayer:
     if "kind" in kw:
         kind = kw.pop("kind")
-        if kind != 2:
+        if isinstance(kind, bool) or kind != 2:
             raise ValueError(f"variant='cheby2' requires kind=2, got kind={kind!r}.")
     return ChebyKANLayer(in_f, out_f, kind=2, **kw)
+
+
+def _make_hermite_prob(in_f: int, out_f: int, **kw: Any) -> HermiteKANLayer:
+    if "physicists" in kw:
+        physicists = kw.pop("physicists")
+        if physicists is not False:
+            raise ValueError(
+                f"variant='hermite_prob' requires physicists=False, got physicists={physicists!r}."
+            )
+    return HermiteKANLayer(in_f, out_f, physicists=False, **kw)
 
 
 def _make_hermite_phys(in_f: int, out_f: int, **kw: Any) -> HermiteKANLayer:
@@ -1871,14 +2025,14 @@ KAN_VARIANTS: dict[str, Callable[..., KANLayerBase]] = {
     "relu": ReLUKANLayer,
     "relukan": ReLUKANLayer,
     "cheby": ChebyKANLayer,
-    "cheby1": ChebyKANLayer,
+    "cheby1": _make_cheby1,
     "chebyshev": ChebyKANLayer,
     "cheby2": _make_cheby2,
     "jacobi": JacobiKANLayer,
     "legendre": LegendreKANLayer,
     "gegenbauer": GegenbauerKANLayer,
     "hermite": HermiteKANLayer,
-    "hermite_prob": HermiteKANLayer,
+    "hermite_prob": _make_hermite_prob,
     "hermite_phys": _make_hermite_phys,
     "laguerre": LaguerreKANLayer,
     "bernstein": BernsteinKANLayer,

@@ -10,8 +10,8 @@ authors:
 repository-code: "https://github.com/Shuril/mlx-KANs"
 url: "https://github.com/Shuril/mlx-KANs"
 license: MIT
-version: "0.2.0"
-date-released: "2026-12-20"
+version: "0.2.1"
+date-released: "2026-12-29"
 keywords:
   - mlx
   - apple-silicon

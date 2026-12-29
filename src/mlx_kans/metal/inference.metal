@@ -4,7 +4,7 @@
 // LUT layout: lut [D_in, L, D_out]
 
 // @kernel: lut_fwd_fused
-// Inputs: x [B, D_in], lut [D_in, L, D_out], bias [D_out], params [2]
+// Inputs: x [B, D_in], lut [D_in, L, D_out], bias [D_out], params [3]: [x_anchor, scale, u_anchor]
 // Outputs: y [B, D_out]
 // Grid: ((D_out + 3) / 4, B, 1)
 // Template: T, INTERP, HAS_BIAS
@@ -18,10 +18,13 @@
 
     if (o0 >= D_out || b >= B) return;
 
-    float x_mid = params[0];
+    float x_anchor = params[0];
     float scale = params[1];
+    float u_anchor = params[2];
+    const bool prescale = (scale > 1e20f) && (metal::fabs(x_anchor) < 1e15f);
+    const float eff_anchor = prescale ? kan_scale_p64(x_anchor) : x_anchor;
+    const float eff_scale = prescale ? (scale * 5.421010862427522e-20f) : scale;
     float max_u = float(L - 1);
-    float half_max_u = 0.5f * max_u;
     int max_i = L - 2;
 
     int rem = metal::min(4, D_out - o0);
@@ -36,7 +39,10 @@
 
     if (aligned4 && INTERP == 0) {
         for (int d = 0; d < D_in; ++d) {
-            float u_raw = metal::fma(float(xb[d]) - x_mid, scale, half_max_u);
+            float xv = float(xb[d]);
+            float u_raw = prescale
+                ? metal::fma(kan_scale_p64(xv) - eff_anchor, eff_scale, u_anchor)
+                : metal::fma(xv - x_anchor, scale, u_anchor);
             if (metal::isnan(u_raw)) {
                 acc = float4(NAN);
                 break;
@@ -54,7 +60,10 @@
         kan_store_f4(y + size_t(b) * size_t(D_out) + size_t(o0), acc);
     } else if (aligned4) {
         for (int d = 0; d < D_in; ++d) {
-            float u_raw = metal::fma(float(xb[d]) - x_mid, scale, half_max_u);
+            float xv = float(xb[d]);
+            float u_raw = prescale
+                ? metal::fma(kan_scale_p64(xv) - eff_anchor, eff_scale, u_anchor)
+                : metal::fma(xv - x_anchor, scale, u_anchor);
             if (metal::isnan(u_raw)) {
                 acc = float4(NAN);
                 break;
@@ -84,7 +93,10 @@
     } else if (rem == 4 && INTERP == 0) {
         float acc0 = acc.x, acc1 = acc.y, acc2 = acc.z, acc3 = acc.w;
         for (int d = 0; d < D_in; ++d) {
-            float u_raw = metal::fma(float(xb[d]) - x_mid, scale, half_max_u);
+            float xv = float(xb[d]);
+            float u_raw = prescale
+                ? metal::fma(kan_scale_p64(xv) - eff_anchor, eff_scale, u_anchor)
+                : metal::fma(xv - x_anchor, scale, u_anchor);
             if (metal::isnan(u_raw)) {
                 acc0 = NAN; acc1 = NAN; acc2 = NAN; acc3 = NAN;
                 break;
@@ -114,7 +126,10 @@
     } else if (rem == 4) {
         float acc0 = acc.x, acc1 = acc.y, acc2 = acc.z, acc3 = acc.w;
         for (int d = 0; d < D_in; ++d) {
-            float u_raw = metal::fma(float(xb[d]) - x_mid, scale, half_max_u);
+            float xv = float(xb[d]);
+            float u_raw = prescale
+                ? metal::fma(kan_scale_p64(xv) - eff_anchor, eff_scale, u_anchor)
+                : metal::fma(xv - x_anchor, scale, u_anchor);
             if (metal::isnan(u_raw)) {
                 acc0 = NAN; acc1 = NAN; acc2 = NAN; acc3 = NAN;
                 break;
@@ -168,7 +183,10 @@
     } else {
         float acc0 = acc.x, acc1 = acc.y, acc2 = acc.z;
         for (int d = 0; d < D_in; ++d) {
-            float u_raw = metal::fma(float(xb[d]) - x_mid, scale, half_max_u);
+            float xv = float(xb[d]);
+            float u_raw = prescale
+                ? metal::fma(kan_scale_p64(xv) - eff_anchor, eff_scale, u_anchor)
+                : metal::fma(xv - x_anchor, scale, u_anchor);
             if (metal::isnan(u_raw)) {
                 acc0 = NAN; acc1 = NAN; acc2 = NAN;
                 break;

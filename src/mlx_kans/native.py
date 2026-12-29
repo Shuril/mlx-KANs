@@ -49,29 +49,35 @@ WAVELET_NAME_TO_ID = {
 }
 
 
+def _is_transform_eval_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("transform", "compile", "vmap", "tracer", "grad", "vjp", "jvp"))
+
+
 def _to_f32_np(arr: Any) -> np.ndarray:
     if isinstance(arr, mx.array):
         try:
-            mx.eval(arr)
             if arr.dtype != mx.float32:
-                arr = arr.astype(mx.float32)
-                mx.eval(arr)
+                arr = arr.astype(mx.float32, stream=mx.cpu)
+            mx.eval(arr)
         except Exception as exc:
-            raise RuntimeError(
-                "AMX / native C backend is inference-only and cannot be used inside "
-                "MLX autograd transformations (grad / value_and_grad). "
-                "Use backend='auto' or 'metal' for training."
-            ) from exc
+            if _is_transform_eval_error(exc):
+                raise RuntimeError(
+                    "AMX / native C backend is inference-only and cannot be used inside "
+                    "MLX autograd transformations (grad / value_and_grad). "
+                    "Use backend='auto' or 'metal' for training."
+                ) from exc
+            raise
         arr = np.asarray(arr)
     else:
         arr = np.asarray(arr, dtype=np.float32)
-    if arr.dtype == np.float32 and arr.flags.c_contiguous:
+    if arr.dtype == np.float32 and arr.flags.c_contiguous and arr.flags.aligned:
         return arr
-    return np.ascontiguousarray(arr, dtype=np.float32)
+    return np.array(arr, dtype=np.float32, order="C", copy=True)
 
 
 def _fast_f32_np(arr: Any) -> np.ndarray:
-    if isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.flags.c_contiguous:
+    if isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.flags.c_contiguous and arr.flags.aligned:
         return arr
     return _to_f32_np(arr)
 
@@ -92,6 +98,9 @@ def _flatten_x_np(x: Any) -> tuple[np.ndarray, tuple[int, ...]]:
     return x_np, orig
 
 
+_F32_TINY = float(np.finfo(np.float32).tiny)
+
+
 def _validate_lut_f32_range(x_min: float, x_max: float, lut_size: int) -> None:
     if lut_size < 2 or lut_size > (1 << 24) + 1:
         raise ValueError(f"lut_size must be in [2, {(1 << 24) + 1}], got {lut_size}.")
@@ -101,15 +110,15 @@ def _validate_lut_f32_range(x_min: float, x_max: float, lut_size: int) -> None:
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         lo32 = float(np.float32(lo_f))
         hi32 = float(np.float32(hi_f))
-        x_mid32 = float(np.float32(0.5 * (lo_f + hi_f)))
-        scale32 = float(np.float32(float(lut_size - 1) / (hi_f - lo_f)))
+        x_mid32 = float(np.float32(0.5 * (lo32 + hi32)))
+        scale32 = float(np.float32(float(lut_size - 1) / (hi32 - lo32))) if hi32 > lo32 else float("inf")
     if not (
         math.isfinite(lo32)
         and math.isfinite(hi32)
         and hi32 > lo32
         and math.isfinite(x_mid32)
         and math.isfinite(scale32)
-        and scale32 > 0.0
+        and scale32 >= _F32_TINY
     ):
         raise ValueError(f"LUT range ({x_min}, {x_max}) with L={lut_size} is not representable in float32.")
 
@@ -119,7 +128,7 @@ def _validate_bspline_grid_np(g_np: np.ndarray, D_in: int, G: int, k: int) -> No
         raise ValueError(f"grid shape {g_np.shape} expected ({D_in}, {G + 2 * k + 1}).")
     if not np.all(np.isfinite(g_np)):
         raise ValueError("grid must contain only finite float32 values.")
-    if np.any(np.diff(g_np, axis=1) < 0.0):
+    if np.any(g_np[:, 1:] < g_np[:, :-1]):
         raise ValueError("grid knots must be non-decreasing along each input dimension.")
     if not np.all(g_np[:, G + k] > g_np[:, k]):
         raise ValueError("grid must have a non-degenerate active domain (t[G+k] > t[k]).")
@@ -525,16 +534,16 @@ def amx_relukan_forward(
     if not (math.isfinite(float(x_min)) and math.isfinite(float(x_max)) and float(x_max) > float(x_min)):
         raise ValueError(f"x_min ({x_min}) and x_max ({x_max}) must be finite with x_max > x_min.")
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        h_d = (float(x_max) - float(x_min)) / float(G)
+        lo32, hi32 = float(np.float32(float(x_min))), float(np.float32(float(x_max)))
+        h_d = (hi32 - lo32) / float(G) if hi32 > lo32 else 0.0
         h32 = float(np.float32(h_d))
         inv_h32 = float(np.float32(1.0 / h_d)) if h_d > 0.0 else float("inf")
         inv_w32 = float(np.float32(1.0 / ((k + 1) * h_d))) if h_d > 0.0 else float("inf")
-        lo32, hi32 = float(np.float32(float(x_min))), float(np.float32(float(x_max)))
     if not (
-        math.isfinite(lo32) and math.isfinite(hi32)
-        and math.isfinite(h32) and h32 > 0.0
-        and math.isfinite(inv_h32) and inv_h32 > 0.0
-        and math.isfinite(inv_w32) and inv_w32 > 0.0
+        math.isfinite(lo32) and math.isfinite(hi32) and hi32 > lo32
+        and math.isfinite(h32) and h32 >= _F32_TINY
+        and math.isfinite(inv_h32) and inv_h32 >= _F32_TINY
+        and math.isfinite(inv_w32) and inv_w32 >= _F32_TINY
     ):
         raise ValueError(f"ReLU-KAN grid range ({x_min}, {x_max}) with G={G}, k={k} is not representable in float32.")
     if wr_np.ndim != 3 or wr_np.shape[0] != D_in or wr_np.shape[1] != G + k or wr_np.shape[2] < 1:
@@ -592,18 +601,31 @@ def amx_poly_forward(
     if poly_type == "legendre":
         alpha, beta = 0.0, 0.0
     with np.errstate(over="ignore", invalid="ignore"):
-        a32 = float(np.float32(float(alpha)))
-        b32 = float(np.float32(float(beta)))
-    if not (math.isfinite(a32) and math.isfinite(b32)):
+        a32 = np.float32(float(alpha))
+        b32 = np.float32(float(beta))
+        a_f = float(a32)
+        b_f = float(b32)
+    if not (math.isfinite(a_f) and math.isfinite(b_f)):
         raise ValueError(f"alpha ({alpha}) and beta ({beta}) must be finite in float32.")
-    if pt_id == 2 and not (a32 > -1.0 and b32 > -1.0):
-        raise ValueError(f"Jacobi parameters must satisfy float32 alpha > -1 and beta > -1, got ({alpha}, {beta}).")
-    if pt_id == 5 and not (a32 > -1.0):
+    if pt_id == 2:
+        with np.errstate(over="ignore", invalid="ignore"):
+            ap1 = np.float32(a32 + np.float32(1.0))
+            bp1 = np.float32(b32 + np.float32(1.0))
+            ab_sum = float(np.float32(ap1 + bp1 + np.float32(64.0)))
+            ab_diff = float(np.float32(a32 - b32))
+        if not (a_f > -1.0 and b_f > -1.0 and math.isfinite(ab_sum) and math.isfinite(ab_diff)):
+            raise ValueError(
+                f"Jacobi parameters must satisfy float32 alpha > -1, beta > -1 without overflow, got ({alpha}, {beta})."
+            )
+    if pt_id == 5 and not (a_f > -1.0):
         raise ValueError(f"Laguerre parameter must satisfy float32 alpha > -1, got {alpha}.")
-    if pt_id == 7 and not (a32 > -0.5 and a32 != 0.0):
-        raise ValueError(
-            f"Gegenbauer parameter lam must satisfy float32 lam > -0.5 and lam != 0.0, got {alpha}."
-        )
+    if pt_id == 7:
+        with np.errstate(over="ignore", invalid="ignore"):
+            two_lam = float(np.float32(np.float32(2.0) * a32 + np.float32(64.0)))
+        if not (a_f > -0.5 and a_f != 0.0 and math.isfinite(two_lam)):
+            raise ValueError(
+                f"Gegenbauer parameter lam must satisfy float32 lam > -0.5 and lam != 0.0 without overflow, got {alpha}."
+            )
     act_id_val = _act_id(base_act)
     act_id = act_id_val if wb_np is not None else 0
     if B == 0:

@@ -39,7 +39,7 @@ inline void poly_eval_basis(float xv, float alpha, float beta, int degree, devic
             float ab_p2 = a_p1 + b_p1;
             float ab = alpha + beta;
             float a_minus_b = alpha - beta;
-            float p1 = 0.5f * (a_minus_b + ab_p2 * u);
+            float p1 = metal::fma(0.5f * ab_p2, u, 0.5f * a_minus_b);
             out[1] = T(p1);
             for (int n = 2; n <= degree; ++n) {
                 float fn = float(n);
@@ -49,11 +49,17 @@ inline void poly_eval_basis(float xv, float alpha, float beta, int degree, devic
                 float s = s2 + 2.0f;
                 float inv_fn = 1.0f / fn;
                 float inv_2n = 0.5f * inv_fn;
-                float inv_s2 = 1.0f / s2;
-                float inv_nab = 1.0f / (fn_m2 + ab_p2);
-                float a1 = (a_minus_b == 0.0f) ? 0.0f : (((s1 * inv_s2) * a_minus_b) * (ab * inv_nab) * inv_2n);
-                float a2 = (s1 * inv_2n) * (s * inv_nab);
-                float a3 = ((fn_m2 + a_p1) * inv_fn) * ((fn_m2 + b_p1) * inv_nab) * (s * inv_s2);
+                float nab = fn_m2 + ab_p2;
+                float r_s1_s2 = s1 / s2;
+                float r_s_s2 = s / s2;
+                float r_s_nab = s / nab;
+                float a1 = (a_minus_b == 0.0f) ? 0.0f : ((r_s1_s2 * a_minus_b) * (ab / nab) * inv_2n);
+                float a2 = (s1 * inv_2n) * r_s_nab;
+                float p_a = fn_m2 + a_p1;
+                float p_b = fn_m2 + b_p1;
+                float p_hi = metal::fmax(p_a, p_b);
+                float p_lo = metal::fmin(p_a, p_b);
+                float a3 = (p_hi / nab) * (p_lo * inv_fn) * r_s_s2;
                 float pn = metal::fma(metal::fma(a2, u, a1), p1, -a3 * p0);
                 out[n] = T(pn);
                 p0 = p1;
@@ -156,6 +162,7 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
     if (POLY_TYPE == 0 || POLY_TYPE == 1) {
         float u = kan_tanh(xv);
         float du_dx = 1.0f - u * u;
+        if (du_dx == 0.0f) return 0.0f;
         float two_u = 2.0f * u;
         float p0 = 1.0f, dp0 = 0.0f;
         if (degree >= 1) {
@@ -174,6 +181,7 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
     } else if (POLY_TYPE == 2) {
         float u = kan_tanh(xv);
         float du_dx = 1.0f - u * u;
+        if (du_dx == 0.0f) return 0.0f;
         float p0 = 1.0f, dp0 = 0.0f;
         if (degree >= 1) {
             float a_p1 = alpha + 1.0f;
@@ -181,7 +189,7 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
             float ab_p2 = a_p1 + b_p1;
             float ab = alpha + beta;
             float a_minus_b = alpha - beta;
-            float p1 = 0.5f * (a_minus_b + ab_p2 * u);
+            float p1 = metal::fma(0.5f * ab_p2, u, 0.5f * a_minus_b);
             float dp1 = 0.5f * ab_p2;
             acc = metal::fma(float(db[1]), dp1, acc);
             for (int n = 2; n <= degree; ++n) {
@@ -192,11 +200,17 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
                 float s = s2 + 2.0f;
                 float inv_fn = 1.0f / fn;
                 float inv_2n = 0.5f * inv_fn;
-                float inv_s2 = 1.0f / s2;
-                float inv_nab = 1.0f / (fn_m2 + ab_p2);
-                float a1 = (a_minus_b == 0.0f) ? 0.0f : (((s1 * inv_s2) * a_minus_b) * (ab * inv_nab) * inv_2n);
-                float a2 = (s1 * inv_2n) * (s * inv_nab);
-                float a3 = ((fn_m2 + a_p1) * inv_fn) * ((fn_m2 + b_p1) * inv_nab) * (s * inv_s2);
+                float nab = fn_m2 + ab_p2;
+                float r_s1_s2 = s1 / s2;
+                float r_s_s2 = s / s2;
+                float r_s_nab = s / nab;
+                float a1 = (a_minus_b == 0.0f) ? 0.0f : ((r_s1_s2 * a_minus_b) * (ab / nab) * inv_2n);
+                float a2 = (s1 * inv_2n) * r_s_nab;
+                float p_a = fn_m2 + a_p1;
+                float p_b = fn_m2 + b_p1;
+                float p_hi = metal::fmax(p_a, p_b);
+                float p_lo = metal::fmin(p_a, p_b);
+                float a3 = (p_hi / nab) * (p_lo * inv_fn) * r_s_s2;
                 float a12 = metal::fma(a2, u, a1);
                 float pn = metal::fma(a12, p1, -a3 * p0);
                 float dpn = metal::fma(a2, p1, metal::fma(a12, dp1, -a3 * dp0));
@@ -244,7 +258,8 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
         if (NORMALIZE && z > 174.0f) {
             acc = 0.0f;
         } else {
-            float dz_dx = kan_sigmoid(xv);
+            float dz_dx = (xv < -40.0f) ? 0.0f : kan_sigmoid(xv);
+            if (dz_dx == 0.0f) return 0.0f;
             float damp = NORMALIZE ? metal::exp(-0.5f * z) : 1.0f;
             float p0 = damp;
             float dp0 = NORMALIZE ? (-0.5f * p0) : 0.0f;
@@ -273,6 +288,7 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
     } else if (POLY_TYPE == 7) {
         float u = kan_tanh(xv);
         float du_dx = 1.0f - u * u;
+        if (du_dx == 0.0f) return 0.0f;
         float p0 = 1.0f, dp0 = 0.0f;
         if (degree >= 1) {
             float two_lam = 2.0f * alpha;
@@ -295,7 +311,8 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
     } else {
         float u = kan_sigmoid(xv);
         float om = 1.0f - u;
-        float du_dx = u * om;
+        float du_dx = (xv < -40.0f || xv > 40.0f) ? 0.0f : (u * om);
+        if (du_dx == 0.0f) return 0.0f;
         float p[33];
         p[0] = 1.0f;
         for (int n = 1; n < degree; ++n) {
@@ -470,7 +487,7 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
                 float ab_p2 = a_p1 + b_p1;
                 float ab = alpha + beta;
                 float a_minus_b = alpha - beta;
-                float p1 = 0.5f * (a_minus_b + ab_p2 * u);
+                float p1 = metal::fma(0.5f * ab_p2, u, 0.5f * a_minus_b);
                 ACCUM_POLY4(p1, w_row + size_t(D_out));
                 for (int n = 2; n <= degree; ++n) {
                     float fn = float(n);
@@ -480,11 +497,17 @@ inline float poly_eval_bwd_dx(float xv, float alpha, float beta, int degree, DBP
                     float s = s2 + 2.0f;
                     float inv_fn = 1.0f / fn;
                     float inv_2n = 0.5f * inv_fn;
-                    float inv_s2 = 1.0f / s2;
-                    float inv_nab = 1.0f / (fn_m2 + ab_p2);
-                    float a1 = (a_minus_b == 0.0f) ? 0.0f : (((s1 * inv_s2) * a_minus_b) * (ab * inv_nab) * inv_2n);
-                    float a2 = (s1 * inv_2n) * (s * inv_nab);
-                    float a3 = ((fn_m2 + a_p1) * inv_fn) * ((fn_m2 + b_p1) * inv_nab) * (s * inv_s2);
+                    float nab = fn_m2 + ab_p2;
+                    float r_s1_s2 = s1 / s2;
+                    float r_s_s2 = s / s2;
+                    float r_s_nab = s / nab;
+                    float a1 = (a_minus_b == 0.0f) ? 0.0f : ((r_s1_s2 * a_minus_b) * (ab / nab) * inv_2n);
+                    float a2 = (s1 * inv_2n) * r_s_nab;
+                    float p_a = fn_m2 + a_p1;
+                    float p_b = fn_m2 + b_p1;
+                    float p_hi = metal::fmax(p_a, p_b);
+                    float p_lo = metal::fmin(p_a, p_b);
+                    float a3 = (p_hi / nab) * (p_lo * inv_fn) * r_s_s2;
                     float pn = metal::fma(metal::fma(a2, u, a1), p1, -a3 * p0);
                     ACCUM_POLY4(pn, w_row + size_t(n) * size_t(D_out));
                     p0 = p1; p1 = pn;

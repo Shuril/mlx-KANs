@@ -13,6 +13,7 @@ from .layers import (
     GRKANLayer,
     KANLinear,
     _ensure_mx,
+    _require_int,
     _set_dtype_preserving_bspline_grids,
     _unfreeze_preserving_frozen_buffers,
 )
@@ -38,25 +39,27 @@ class KATFFN(nn.Module):
         dtype: mx.Dtype = mx.float32,
     ):
         super().__init__()
+        d_model = _require_int(d_model, "d_model")
         if d_model < 1:
             raise ValueError(f"d_model must be >= 1, got {d_model}.")
-        d_ff = d_ff if d_ff is not None else (4 * d_model)
-        if d_ff < 1:
-            raise ValueError(f"d_ff must be >= 1, got {d_ff}.")
+        d_ff_val = _require_int(d_ff, "d_ff") if d_ff is not None else (4 * d_model)
+        if d_ff_val < 1:
+            raise ValueError(f"d_ff must be >= 1, got {d_ff_val}.")
         if not (0.0 <= dropout < 1.0):
             raise ValueError(f"dropout must be in [0, 1), got {dropout}.")
-        self.d_model = int(d_model)
+        self.d_model = d_model
         self.fc1 = GRKANLayer(
-            d_model, d_ff, num_groups=num_groups,
+            d_model, d_ff_val, num_groups=num_groups,
             m_degree=m_degree, n_degree=n_degree, init="identity", backend=backend, dtype=dtype,
         )
         self.fc2 = GRKANLayer(
-            d_ff, d_model, num_groups=num_groups,
+            d_ff_val, d_model, num_groups=num_groups,
             m_degree=m_degree, n_degree=n_degree, init=act_init, backend=backend, dtype=dtype,
         )
         self.drop = nn.Dropout(dropout) if dropout > 0.0 else None
 
     def __call__(self, x: mx.array) -> mx.array:
+        x = _ensure_mx(x)
         h = self.fc1(x)
         if self.drop is not None:
             h = self.drop(h)
@@ -77,12 +80,14 @@ class KANAttention(nn.Module):
         **kan_kwargs,
     ):
         super().__init__()
+        d_model = _require_int(d_model, "d_model")
+        num_heads = _require_int(num_heads, "num_heads")
         if d_model < 1 or num_heads < 1:
             raise ValueError(f"d_model and num_heads must be >= 1, got ({d_model}, {num_heads}).")
         if d_model % num_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads}).")
-        self.d_model = int(d_model)
-        self.num_heads = int(num_heads)
+        self.d_model = d_model
+        self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
 
@@ -140,13 +145,15 @@ class KATBlock(nn.Module):
         **ffn_kwargs,
     ):
         super().__init__()
+        d_model = _require_int(d_model, "d_model")
+        num_heads = _require_int(num_heads, "num_heads")
         if d_model < 1 or num_heads < 1:
             raise ValueError(f"d_model and num_heads must be >= 1, got ({d_model}, {num_heads}).")
         if d_model % num_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads}).")
         if not (0.0 <= dropout < 1.0):
             raise ValueError(f"dropout must be in [0, 1), got {dropout}.")
-        self.d_model = int(d_model)
+        self.d_model = d_model
         self.norm1 = nn.RMSNorm(d_model)
         self.norm2 = nn.RMSNorm(d_model)
         self.norm1.set_dtype(dtype)
@@ -169,7 +176,7 @@ class KATBlock(nn.Module):
                 d_model, d_ff=d_ff, num_groups=num_groups, dropout=dropout, dtype=dtype, **ffn_kwargs
             )
         else:
-            d_ff_val = d_ff if d_ff is not None else (2 * d_model)
+            d_ff_val = _require_int(d_ff, "d_ff") if d_ff is not None else (2 * d_model)
             if d_ff_val < 1:
                 raise ValueError(f"d_ff must be >= 1, got {d_ff_val}.")
             ffn_layers: list[nn.Module] = [KANLinear(d_model, d_ff_val, variant=ffn_variant, dtype=dtype, **ffn_kwargs)]

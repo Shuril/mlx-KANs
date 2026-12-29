@@ -34,7 +34,7 @@ from .layers import (
 from .models import KAN, BakedKAN, DeepKAN
 from .recurrent import KANGRU, KANGRUCell
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "KAN",

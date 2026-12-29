@@ -25,10 +25,11 @@ inline float eval_wavelet_fwd(float t) {
         float u = two_pi * t;
         if (metal::isinf(u)) {
             return 0.0f;
-        } else if (metal::fabs(u) < 1e-3f) {
-            return 1.0f - (u * u) * (1.0f / 6.0f);
+        } else if (metal::fabs(u) < 0.5f) {
+            float u2 = u * u;
+            return 1.0f - u2 * (1.0f / 6.0f - u2 * (1.0f / 120.0f - u2 * (1.0f / 5040.0f - u2 * (1.0f / 362880.0f))));
         } else {
-            return metal::sin(u) / u;
+            return metal::precise::sin(u) / u;
         }
     }
 }
@@ -55,11 +56,12 @@ inline float eval_wavelet_deriv(float t) {
         float u = two_pi * t;
         if (metal::isinf(u)) {
             return 0.0f;
-        } else if (metal::fabs(u) < 1e-3f) {
-            return -two_pi * u * (1.0f / 3.0f);
+        } else if (metal::fabs(u) < 0.5f) {
+            float u2 = u * u;
+            return -two_pi * u * (1.0f / 3.0f - u2 * (1.0f / 30.0f - u2 * (1.0f / 840.0f - u2 * (1.0f / 45360.0f))));
         } else {
             float cu, su;
-            su = metal::sincos(u, cu);
+            su = metal::precise::sincos(u, cu);
             return (two_pi / u) * (cu - su / u);
         }
     }
@@ -95,13 +97,13 @@ inline void eval_wavelet(float t, thread float& psi, thread float& dpsi) {
         if (metal::isinf(u)) {
             psi = 0.0f;
             dpsi = 0.0f;
-        } else if (metal::fabs(u) < 1e-3f) {
+        } else if (metal::fabs(u) < 0.5f) {
             float u2 = u * u;
-            psi = 1.0f - u2 * (1.0f / 6.0f);
-            dpsi = -two_pi * u * (1.0f / 3.0f);
+            psi = 1.0f - u2 * (1.0f / 6.0f - u2 * (1.0f / 120.0f - u2 * (1.0f / 5040.0f - u2 * (1.0f / 362880.0f))));
+            dpsi = -two_pi * u * (1.0f / 3.0f - u2 * (1.0f / 30.0f - u2 * (1.0f / 840.0f - u2 * (1.0f / 45360.0f))));
         } else {
             float cu, su;
-            su = metal::sincos(u, cu);
+            su = metal::precise::sincos(u, cu);
             psi = su / u;
             dpsi = (two_pi / u) * (cu - psi);
         }

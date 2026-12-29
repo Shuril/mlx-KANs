@@ -75,15 +75,52 @@ inline float kan_softplus(float x) {
 
 template <typename U>
 inline float4 kan_load_f4(const device U* ptr) {
-    return float4(*(const device metal::vec<U, 4>*)ptr);
+    if ((ulong(ptr) & (alignof(metal::vec<U, 4>) - 1)) == 0) {
+        return float4(*(const device metal::vec<U, 4>*)ptr);
+    }
+    return float4(float(ptr[0]), float(ptr[1]), float(ptr[2]), float(ptr[3]));
 }
 
 template <typename U>
 inline float4 kan_load_f4(const constant U* ptr) {
-    return float4(*(const constant metal::vec<U, 4>*)ptr);
+    if ((ulong(ptr) & (alignof(metal::vec<U, 4>) - 1)) == 0) {
+        return float4(*(const constant metal::vec<U, 4>*)ptr);
+    }
+    return float4(float(ptr[0]), float(ptr[1]), float(ptr[2]), float(ptr[3]));
 }
 
 template <typename U>
 inline void kan_store_f4(device U* ptr, float4 v) {
-    *(device metal::vec<U, 4>*)ptr = metal::vec<U, 4>(v);
+    if ((ulong(ptr) & (alignof(metal::vec<U, 4>) - 1)) == 0) {
+        *(device metal::vec<U, 4>*)ptr = metal::vec<U, 4>(v);
+        return;
+    }
+    ptr[0] = U(v.x);
+    ptr[1] = U(v.y);
+    ptr[2] = U(v.z);
+    ptr[3] = U(v.w);
+}
+
+// Bit-exact IEEE-754 float32 scale by 2^64 without float ops on subnormals (immune to Metal GPU FTZ).
+inline float kan_scale_p64(float v) {
+    uint bits = as_type<uint>(v);
+    uint exp = (bits >> 23) & 0xFFu;
+    uint mant = bits & 0x7FFFFFu;
+    if (exp == 0u) {
+        if (mant == 0u) return v;
+        float mag = float(mant) * 2.5849394142282115e-26f; // 2^(-149 + 64)
+        return (bits & 0x80000000u) ? -mag : mag;
+    }
+    return v * 1.8446744073709552e19f; // 2^64
+}
+
+inline float4 kan_scale_p64_4(float4 v) {
+    return float4(kan_scale_p64(v.x), kan_scale_p64(v.y), kan_scale_p64(v.z), kan_scale_p64(v.w));
+}
+
+// Order-preserving signed int key for non-NaN float32 (avoids Metal GPU subnormal FTZ in comparisons).
+inline int kan_f32_ord(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) == 0u) return 0; // -0.0f == +0.0f
+    return (u & 0x80000000u) ? -int(u & 0x7FFFFFFFu) : int(u);
 }

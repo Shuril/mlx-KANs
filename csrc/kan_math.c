@@ -54,6 +54,31 @@ static inline int32_t find_knot_span(const float* t, int32_t G, int32_t k, float
     return lo;
 }
 
+static inline void bspline_span_weights(float x, float t_lo, float t_hi, float* wr, float* wl) {
+    float m = fmaxf(fabsf(x), fmaxf(fabsf(t_lo), fabsf(t_hi)));
+    if (m < 1.0f) {
+        const float S = 1.8446744073709552e19f; /* 2^64 exact power of 2 */
+        x *= S;
+        t_lo *= S;
+        t_hi *= S;
+    }
+    float l = x - t_lo;
+    float r = t_hi - x;
+    float d = l + r;
+    if (isinf(d) || isinf(l) || isinf(r)) {
+        l = 0.25f * x - 0.25f * t_lo;
+        r = 0.25f * t_hi - 0.25f * x;
+        d = l + r;
+    }
+    if (fabsf(d) > FLT_MIN) {
+        *wr = r / d;
+        *wl = l / d;
+    } else {
+        *wr = 0.0f;
+        *wl = 0.0f;
+    }
+}
+
 /* Compute only the k+1 non-zero B-spline basis values N[0..k] at x for span s.
  * Implements Piegl & Tiller Algorithm A2.2 (Numerically stable Cox-de Boor). */
 static inline void bspline_nonzero_basis(
@@ -63,18 +88,15 @@ static inline void bspline_nonzero_basis(
     float x,
     float* N
 ) {
-    float left[16];
-    float right[16];
     N[0] = 1.0f;
     for (int32_t j = 1; j <= k; ++j) {
-        left[j] = x - t[s + 1 - j];
-        right[j] = t[s + j] - x;
         float saved = 0.0f;
         for (int32_t r = 0; r < j; ++r) {
-            float denom = right[r + 1] + left[j - r];
-            float temp = (fabsf(denom) > FLT_MIN) ? (N[r] / denom) : 0.0f;
-            N[r] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
+            float nr = N[r];
+            float wr, wl;
+            bspline_span_weights(x, t[s + 1 - j + r], t[s + r + 1], &wr, &wl);
+            N[r] = saved + nr * wr;
+            saved = nr * wl;
         }
         N[j] = saved;
     }
@@ -195,9 +217,16 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
         }
 
         if (valid_n == 0) {
-            float h_unif = 2.0f / (float)G;
             for (int32_t g = 0; g <= G; ++g) {
-                interior[g] = -1.0f + (float)g * h_unif;
+                double u = (double)g / (double)G;
+                interior[g] = (float)(-1.0 + 2.0 * u);
+            }
+            interior[0] = -1.0f;
+            interior[G] = 1.0f;
+            for (int32_t g = 1; g <= G; ++g) {
+                if (!(interior[g] > interior[g - 1])) {
+                    interior[g] = nextafterf(interior[g - 1], INFINITY);
+                }
             }
         } else {
             qsort(col, (size_t)valid_n, sizeof(float), cmp_float_asc);
@@ -210,30 +239,38 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
                 xmax = 1.0f;
                 use_uniform = 1;
             } else {
-                float end_scale = fmaxf(fabsf(xmin), fabsf(xmax));
-                float min_span = fmaxf(16.0f * FLT_MIN * (float)G, 16.0f * FLT_EPSILON * (float)G * end_scale);
-                float data_span = col[valid_n - 1] - col[0];
-                if (data_span < min_span) {
+                double d_end_s = fmax(fabs((double)xmin), fabs((double)xmax));
+                double d_min_span = fmax((double)FLT_MIN * (double)G, 2.0 * (double)FLT_EPSILON * (double)G * d_end_s);
+                double data_span = (double)col[valid_n - 1] - (double)col[0];
+                if (data_span < d_min_span) {
                     /* Constant or near-constant data: quantiles are degenerate, use uniform grid */
                     use_uniform = 1;
                 }
-                if (xmax - xmin < min_span) {
-                    float mid = 0.5f * (xmin + xmax);
-                    float half_span = fmaxf(1.0f, 1e-4f * fabsf(mid));
-                    if (!isfinite(mid - half_span) || !isfinite(mid + half_span)) {
+                double cur_span = (double)xmax - (double)xmin;
+                if (cur_span < d_min_span) {
+                    double d_mid = 0.5 * ((double)xmin + (double)xmax);
+                    double d_half = (cur_span > 0.0)
+                        ? (0.5 * d_min_span)
+                        : fmax(fmax(1.0, 1e-4 * fabs(d_mid)), 0.5 * d_min_span);
+                    float new_lo = (float)(d_mid - d_half);
+                    float new_hi = (float)(d_mid + d_half);
+                    if (!isfinite(d_half) || !isfinite(new_lo) || !isfinite(new_hi) ||
+                        !isfinite(new_hi - new_lo) || !(new_hi > new_lo)) {
                         xmin = -1.0f;
                         xmax = 1.0f;
                     } else {
-                        xmin = mid - half_span;
-                        xmax = mid + half_span;
+                        xmin = new_lo;
+                        xmax = new_hi;
                     }
                     use_uniform = 1;
                 }
             }
 
-            float h_unif = (xmax - xmin) / (float)G;
+            double d_xmin = (double)xmin;
+            double d_xmax = (double)xmax;
+            double d_span = d_xmax - d_xmin;
             for (int32_t g = 0; g <= G; ++g) {
-                float u_val = xmin + (float)g * h_unif;
+                float u_val = (float)(d_xmin + ((double)g / (double)G) * d_span);
                 if (use_uniform) {
                     interior[g] = u_val;
                 } else {
@@ -249,11 +286,14 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
                     interior[g] = grid_eps * u_val + (1.0f - grid_eps) * q_val;
                 }
             }
+            /* Pin exact endpoints so float32 rounding never shrinks [xmin, xmax]. */
+            interior[0] = xmin;
+            interior[G] = xmax;
 
             /* Enforce strict monotonicity to avoid zero denominators (ULP-aware for large magnitudes) */
             float span_scale = fmaxf(fabsf(xmin), fabsf(xmax));
             float min_step = 1e-5f * (xmax - xmin) / (float)G;
-            float ulp_step = 8.0f * FLT_EPSILON * span_scale;
+            float ulp_step = FLT_EPSILON * span_scale;
             if (min_step < FLT_MIN) min_step = FLT_MIN;
             if (min_step < ulp_step) min_step = ulp_step;
             for (int32_t g = 1; g <= G; ++g) {
@@ -265,6 +305,9 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
                     interior[g] = target;
                 }
             }
+            if (isfinite(xmax) && interior[G] < xmax) {
+                interior[G] = xmax;
+            }
         }
 
         float* tg = out_grid + (size_t)d * grid_len;
@@ -273,7 +316,7 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
         double d_hi = (double)interior[G];
         double d_h = (d_hi - d_lo) / (double)G;
         double d_end_scale = fmax(fabs(d_lo), fabs(d_hi));
-        double d_min_h = fmax((double)FLT_MIN, 8.0 * (double)FLT_EPSILON * d_end_scale);
+        double d_min_h = fmax((double)FLT_MIN, (double)FLT_EPSILON * d_end_scale);
         if (!isfinite(d_h) || d_h < d_min_h) d_h = d_min_h;
 
         double max_lo_h = ((double)FLT_MAX + d_lo) / (double)(k + 1);
@@ -294,6 +337,13 @@ mlx_kans_status_t mlx_kans_compute_adaptive_grid(
             double ch = (c_hi - c_lo) / (double)G;
             for (int32_t g = 0; g <= G; ++g) {
                 interior[g] = (float)(c_lo + (double)g * ch);
+            }
+            interior[0] = (float)c_lo;
+            interior[G] = (float)c_hi;
+            for (int32_t g = 1; g <= G; ++g) {
+                if (!(interior[g] > interior[g - 1])) {
+                    interior[g] = nextafterf(interior[g - 1], INFINITY);
+                }
             }
             d_lo = (double)interior[0];
             d_hi = (double)interior[G];
@@ -465,9 +515,7 @@ mlx_kans_status_t mlx_kans_fit_bspline_coeffs(
                 }
             }
             float xv = x[(size_t)b * D_in + d];
-            if (!isfinite(xv)) continue;
-            if (xv < t[k]) xv = t[k];
-            if (xv > t[G_new + k]) xv = t[G_new + k];
+            if (!(xv >= t[k] && xv <= t[G_new + k])) continue;
 
             int32_t s = find_knot_span(t, G_new, k, xv);
             bspline_nonzero_basis(t, s, k, xv, N);
@@ -505,9 +553,7 @@ mlx_kans_status_t mlx_kans_fit_bspline_coeffs(
             memset(ATY, 0, (size_t)K * (size_t)D_out * sizeof(double));
             for (int32_t b = 0; b < B; ++b) {
                 float xv = x[(size_t)b * D_in + d];
-                if (!isfinite(xv)) continue;
-                if (xv < t[k]) xv = t[k];
-                if (xv > t[G_new + k]) xv = t[G_new + k];
+                if (!(xv >= t[k] && xv <= t[G_new + k])) continue;
                 int32_t s = find_knot_span(t, G_new, k, xv);
                 bspline_nonzero_basis(t, s, k, xv, N);
                 int32_t base = s - k;
@@ -1114,11 +1160,13 @@ mlx_kans_status_t mlx_kans_lut_eval_cpu(
     }
     const float x_mid = (float)(0.5 * ((double)x_min + (double)x_max));
     const float scale = (float)((double)(lut_size - 1) / ((double)x_max - (double)x_min));
-    if (!isfinite(x_mid) || !isfinite(scale) || !(scale > 0.0f)) {
+    if (!isfinite(x_mid) || !isfinite(scale) || !(scale >= FLT_MIN)) {
         return MLX_KANS_ERR_INVALID_ARG;
     }
-    const float half_max_u = 0.5f * (float)(lut_size - 1);
     const float max_u = (float)(lut_size - 1);
+    const int use_lo = isfinite(x_max - x_min);
+    const float x_anchor = use_lo ? x_min : x_mid;
+    const float u_anchor = use_lo ? 0.0f : (0.5f * max_u);
     const int32_t max_idx = lut_size - 2;
 
     for (int32_t b = 0; b < B; ++b) {
@@ -1128,7 +1176,7 @@ mlx_kans_status_t mlx_kans_lut_eval_cpu(
             float acc = bias ? bias[o] : 0.0f;
             const float* lut_o = lut + (size_t)o * D_in * lut_size;
             for (int32_t d = 0; d < D_in; ++d) {
-                float u = fmaf(xb[d] - x_mid, scale, half_max_u);
+                float u = fmaf(xb[d] - x_anchor, scale, u_anchor);
                 if (isnan(u)) {
                     acc = NAN;
                     break;

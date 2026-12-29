@@ -95,6 +95,11 @@ static int get_ro_f32_buf(PyObject* obj, Py_buffer* view, size_t expected_elems,
         PyErr_Format(PyExc_ValueError, "%s buffer too small (need %zu floats)", name, expected_elems);
         return -1;
     }
+    if (view->len > 0 && (((uintptr_t)view->buf) % _Alignof(float)) != 0) {
+        PyBuffer_Release(view);
+        PyErr_Format(PyExc_ValueError, "%s buffer must be %zu-byte aligned", name, (size_t)_Alignof(float));
+        return -1;
+    }
     return 0;
 }
 
@@ -114,6 +119,11 @@ static int get_rw_f32_buf(PyObject* obj, Py_buffer* view, size_t expected_elems,
     if (view->len < 0 || (size_t)view->len < expected_elems * sizeof(float)) {
         PyBuffer_Release(view);
         PyErr_Format(PyExc_ValueError, "%s output buffer too small (need %zu floats)", name, expected_elems);
+        return -1;
+    }
+    if (view->len > 0 && (((uintptr_t)view->buf) % _Alignof(float)) != 0) {
+        PyBuffer_Release(view);
+        PyErr_Format(PyExc_ValueError, "%s output buffer must be %zu-byte aligned", name, (size_t)_Alignof(float));
         return -1;
     }
     return 0;
@@ -340,6 +350,12 @@ static PyObject* py_fit_symbolic_1d(PyObject* self, PyObject* args) {
         PyBuffer_Release(&bx);
         PyBuffer_Release(&by);
         PyErr_SetString(PyExc_ValueError, "x and y must be matching float32 buffers");
+        return NULL;
+    }
+    if ((((uintptr_t)bx.buf) % _Alignof(float)) != 0 || (((uintptr_t)by.buf) % _Alignof(float)) != 0) {
+        PyBuffer_Release(&bx);
+        PyBuffer_Release(&by);
+        PyErr_Format(PyExc_ValueError, "x and y buffers must be %zu-byte aligned", (size_t)_Alignof(float));
         return NULL;
     }
     Py_ssize_t n_sz = bx.len / (Py_ssize_t)sizeof(float);

@@ -2,9 +2,18 @@
 // Sparse-support ReLU-KAN kernels (basis+GEMM and fused forward paths).
 // Basis R_i(x) = C * [ReLU(e_i - x) * ReLU(x - s_i)]^2, where C = 16 / W^4.
 
+// @header
+inline float relukan_pos(float xv, float x_anchor, float u_anchor, float inv_h) {
+    if (inv_h > 1e20f && metal::fabs(x_anchor) < 1e15f) {
+        const float INV_S = 5.421010862427522e-20f; // 2^-64
+        return metal::fma(kan_scale_p64(xv) - kan_scale_p64(x_anchor), inv_h * INV_S, u_anchor);
+    }
+    return metal::fma(xv - x_anchor, inv_h, u_anchor);
+}
+
 // @kernel: relukan_basis_fwd
 // Evaluates sparse ReLU-KAN basis [B, D_in, K] in ONE zero-spill kernel
-// Inputs: x [B, D_in], params [5]: [x_min, h, inv_h, inv_W, float(K)]
+// Inputs: x [B, D_in], params [5]: [x_anchor, u_anchor, inv_h, inv_W, float(K)]
 // Outputs: basis [B, D_in, K]
 // Grid: (D_in, B, 1)
 // Template: T, K_PHASE
@@ -17,7 +26,8 @@
 
     if (d >= D_in || b >= B) return;
 
-    float x_min = params[0];
+    float x_anchor = params[0];
+    float u_anchor = params[1];
     float inv_h = params[2];
 
     size_t bd = size_t(b) * size_t(D_in) + size_t(d);
@@ -27,7 +37,7 @@
         for (int i = 0; i < K; ++i) out[i] = T(xv);
         return;
     }
-    float pos = (xv - x_min) * inv_h;
+    float pos = relukan_pos(xv, x_anchor, u_anchor, inv_h);
     if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
         int i0 = int(metal::floor(pos));
         int i_start = metal::max(0, i0);
@@ -79,13 +89,14 @@
 
     if (d >= D_in || b >= B) return;
 
-    float x_min = params[0];
+    float x_anchor = params[0];
+    float u_anchor = params[1];
     float inv_h = params[2];
     float inv_W = params[3];
 
     size_t bd = size_t(b) * size_t(D_in) + size_t(d);
     float xv = float(x[bd]);
-    float pos = (xv - x_min) * inv_h;
+    float pos = relukan_pos(xv, x_anchor, u_anchor, inv_h);
     float acc = 0.0f;
     if (metal::isnan(xv)) {
         acc = xv;
@@ -111,7 +122,7 @@
 
 // @kernel: relukan_basis_act_fwd
 // Fused sparse ReLU-KAN basis [B, D_in, K] + base activation act_x [B, D_in] in one kernel.
-// Inputs: x [B, D_in], params [5]: [x_min, h, inv_h, inv_W, float(K)]
+// Inputs: x [B, D_in], params [5]: [x_anchor, u_anchor, inv_h, inv_W, float(K)]
 // Outputs: basis [B, D_in, K], act_x [B, D_in]
 // Grid: (D_in, B, 1)
 // Template: T, K_PHASE, ACT
@@ -124,7 +135,8 @@
 
     if (d >= D_in || b >= B) return;
 
-    float x_min = params[0];
+    float x_anchor = params[0];
+    float u_anchor = params[1];
     float inv_h = params[2];
 
     size_t bd = size_t(b) * size_t(D_in) + size_t(d);
@@ -136,7 +148,7 @@
         for (int i = 0; i < K; ++i) out[i] = T(xv);
         return;
     }
-    float pos = (xv - x_min) * inv_h;
+    float pos = relukan_pos(xv, x_anchor, u_anchor, inv_h);
     if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
         int i0 = int(metal::floor(pos));
         int i_start = metal::max(0, i0);
@@ -188,13 +200,14 @@
 
     if (d >= D_in || b >= B) return;
 
-    float x_min = params[0];
+    float x_anchor = params[0];
+    float u_anchor = params[1];
     float inv_h = params[2];
     float inv_W = params[3];
 
     size_t bd = size_t(b) * size_t(D_in) + size_t(d);
     float xv = float(x[bd]);
-    float pos = (xv - x_min) * inv_h;
+    float pos = relukan_pos(xv, x_anchor, u_anchor, inv_h);
     float acc = float(dact_x[bd]) * kan_base_act_deriv<ACT>(xv);
     if (metal::isnan(xv)) {
         acc = xv;
@@ -234,7 +247,8 @@
 
     if (o0 >= D_out || b >= B) return;
 
-    float x_min = params[0];
+    float x_anchor = params[0];
+    float u_anchor = params[1];
     float inv_h = params[2];
 
     int rem = metal::min(4, D_out - o0);
@@ -252,7 +266,7 @@
                 float act_v = kan_base_act<ACT>(xv);
                 acc = metal::fma(kan_load_f4(w_base + size_t(d) * size_t(D_out) + size_t(o0)), float4(act_v), acc);
             }
-            float pos = (xv - x_min) * inv_h;
+            float pos = relukan_pos(xv, x_anchor, u_anchor, inv_h);
             if (metal::isnan(xv)) {
                 acc += float4(xv);
             } else if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
@@ -284,7 +298,7 @@
                 acc2 = metal::fma(float(w_base[wb_off + 2]), act_v, acc2);
                 acc3 = metal::fma(float(w_base[wb_off + 3]), act_v, acc3);
             }
-            float pos = (xv - x_min) * inv_h;
+            float pos = relukan_pos(xv, x_anchor, u_anchor, inv_h);
             if (metal::isnan(xv)) {
                 acc0 += xv; acc1 += xv; acc2 += xv; acc3 += xv;
             } else if (pos > -float(K_PHASE + 1) && pos < float(K + 1)) {
@@ -323,7 +337,7 @@
                 if (rem > 1) acc1 = metal::fma(float(w_base[wb_off + 1]), act_v, acc1);
                 if (rem > 2) acc2 = metal::fma(float(w_base[wb_off + 2]), act_v, acc2);
             }
-            float pos = (xv - x_min) * inv_h;
+            float pos = relukan_pos(xv, x_anchor, u_anchor, inv_h);
             if (metal::isnan(xv)) {
                 if (rem > 0) acc0 += xv;
                 if (rem > 1) acc1 += xv;

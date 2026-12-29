@@ -11,6 +11,7 @@ import numpy as np
 from mlx import nn
 
 from . import native
+from .kernels.functional import _F32_TINY, _validate_f32_lut_range
 from .layers import (
     BakedLUTKANLayer,
     BSplineKANLayer,
@@ -19,6 +20,7 @@ from .layers import (
     _clone_norm,
     _ensure_mx,
     _infer_layer_dtype,
+    _require_int,
     _set_dtype_preserving_bspline_grids,
     _unfreeze_preserving_frozen_buffers,
 )
@@ -118,7 +120,7 @@ class KAN(nn.Module):
         super().__init__()
         if len(widths) < 2:
             raise ValueError("widths must have at least 2 entries: [in_dim, ..., out_dim].")
-        self.widths = [int(w) for w in widths]
+        self.widths = [_require_int(w, "widths element") for w in widths]
         if any(w < 1 for w in self.widths):
             raise ValueError(f"All widths must be >= 1, got {self.widths}.")
         if not (0.0 <= dropout < 1.0):
@@ -191,9 +193,25 @@ class KAN(nn.Module):
         ridge_lambda: float = 1e-5,
     ) -> None:
         """Propagate x through the network and adaptively update all BSplineKANLayer grids."""
+        if not (
+            math.isfinite(float(grid_eps))
+            and 0.0 <= float(grid_eps) <= 1.0
+            and math.isfinite(float(margin))
+            and float(margin) >= 0.0
+            and math.isfinite(float(ridge_lambda))
+            and float(ridge_lambda) >= 0.0
+        ):
+            raise ValueError(
+                f"grid_eps ({grid_eps}) must be in [0, 1], margin ({margin}) >= 0, "
+                f"and ridge_lambda ({ridge_lambda}) >= 0 (all finite)."
+            )
         h = _ensure_mx(x)
         if not mx.issubdtype(h.dtype, mx.floating):
             h = h.astype(mx.float32)
+        if h.ndim < 1 or h.shape[-1] != self.widths[0]:
+            raise ValueError(f"Expected x last dim == {self.widths[0]}, got shape {h.shape}.")
+        if h.size == 0:
+            raise ValueError("update_grid requires at least 1 sample (got empty batch).")
         for i, layer in enumerate(self.layers):
             norm = self.norms[i]
             inp = norm(h) if norm is not None else h
@@ -211,17 +229,20 @@ class KAN(nn.Module):
         ridge_lambda: float = 1e-5,
     ) -> None:
         """Coarse-to-fine grid refinement across all BSplineKANLayer layers."""
-        if isinstance(new_grid_size, bool) or not isinstance(new_grid_size, int):
-            raise ValueError(f"new_grid_size must be an int, got {type(new_grid_size).__name__}.")  # noqa: TRY004
+        new_grid_size = _require_int(new_grid_size, "new_grid_size")
+        if new_grid_size < 1:
+            raise ValueError(f"new_grid_size must be >= 1, got {new_grid_size}.")
         if not (
             math.isfinite(float(grid_eps))
+            and 0.0 <= float(grid_eps) <= 1.0
             and math.isfinite(float(margin))
+            and float(margin) >= 0.0
             and math.isfinite(float(ridge_lambda))
             and float(ridge_lambda) >= 0.0
         ):
             raise ValueError(
-                f"grid_eps ({grid_eps}), margin ({margin}), and ridge_lambda ({ridge_lambda}) "
-                "must be finite with ridge_lambda >= 0."
+                f"grid_eps ({grid_eps}) must be in [0, 1], margin ({margin}) >= 0, "
+                f"and ridge_lambda ({ridge_lambda}) >= 0 (all finite)."
             )
         for idx, layer in enumerate(self.layers):
             if isinstance(layer, BSplineKANLayer) and new_grid_size <= layer.grid_size:
@@ -263,13 +284,14 @@ class KAN(nn.Module):
         lo, hi = float(x_range[0]), float(x_range[1])
         if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
             raise ValueError(f"x_range must be finite with hi > lo, got {x_range}.")
+        n_samples = _require_int(n_samples, "n_samples")
+        top_k = _require_int(top_k, "top_k")
         if n_samples < 4:
             raise ValueError(f"n_samples must be >= 4, got {n_samples}.")
         if top_k < 1:
             raise ValueError(f"top_k must be >= 1, got {top_k}.")
-        t = mx.linspace(lo, hi, n_samples, dtype=mx.float32)
-        mx.eval(t)
-        t_np = np.ascontiguousarray(np.asarray(t), dtype=np.float32)
+        t_np = np.ascontiguousarray(np.linspace(lo, hi, n_samples, dtype=np.float64), dtype=np.float32)
+        t = mx.array(t_np)
         summary = []
         for layer in self.layers:
             edges = layer.eval_edge_grid(t).astype(mx.float32)
@@ -316,14 +338,18 @@ class KAN(nn.Module):
         If `calibration_x` is provided, calibrates each layer's exact LUT [x_min, x_max]
         range automatically from the layer's activation distribution.
         """
-        if isinstance(lut_size, bool) or not isinstance(lut_size, int):
-            raise ValueError(f"lut_size must be an int, got {type(lut_size).__name__}.")  # noqa: TRY004
-        if lut_size < 2:
-            raise ValueError(f"lut_size must be >= 2, got {lut_size}.")
+        lut_size = _require_int(lut_size, "lut_size")
+        if lut_size < 2 or lut_size > (1 << 24) + 1:
+            raise ValueError(f"lut_size must be in [2, {(1 << 24) + 1}], got {lut_size}.")
+        _validate_f32_lut_range(float(x_range[0]), float(x_range[1]), lut_size)
+        if interp not in ("linear", "cubic"):
+            raise ValueError(f"Unknown interp '{interp}'. Use 'linear' or 'cubic'.")
         if not (math.isfinite(float(margin)) and float(margin) >= 0.0):
             raise ValueError(f"margin must be finite and >= 0, got {margin}.")
         if backend is None:
             backend = "amx" if all(getattr(layer, "backend", None) == "amx" for layer in self.layers) else "metal"
+        if backend not in ("metal", "auto", "amx"):
+            raise ValueError(f"Unknown backend '{backend}'. Use 'metal', 'auto', or 'amx'.")
         if calibration_x is not None:
             calibration_x = _ensure_mx(calibration_x)
             if not mx.issubdtype(calibration_x.dtype, mx.floating):
@@ -354,13 +380,13 @@ class KAN(nn.Module):
                     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                         lo32 = float(np.float32(lo))
                         hi32 = float(np.float32(hi))
-                        x_mid32 = float(np.float32(0.5 * (lo + hi)))
-                        scale32 = float(np.float32(float(lut_size - 1) / (hi - lo))) if hi > lo else float("inf")
+                        x_mid32 = float(np.float32(0.5 * (lo32 + hi32)))
+                        scale32 = float(np.float32(float(lut_size - 1) / (hi32 - lo32))) if hi32 > lo32 else float("inf")
                     if not (
                         math.isfinite(lo) and math.isfinite(hi)
                         and math.isfinite(lo32) and math.isfinite(hi32) and hi32 > lo32
-                        and math.isfinite(x_mid32) and math.isfinite(scale32) and scale32 > 0.0
-                    ) or hi <= lo + 1e-4:
+                        and math.isfinite(x_mid32) and math.isfinite(scale32) and scale32 >= _F32_TINY
+                    ):
                         mid = 0.5 * (lo + hi) if (math.isfinite(lo) and math.isfinite(hi)) else 0.0
                         if not math.isfinite(float(np.float32(mid))):
                             mid = 0.0

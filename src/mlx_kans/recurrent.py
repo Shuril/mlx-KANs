@@ -11,6 +11,7 @@ from mlx import nn
 from .layers import (
     KANLinear,
     _ensure_mx,
+    _require_int,
     _set_dtype_preserving_bspline_grids,
     _unfreeze_preserving_frozen_buffers,
 )
@@ -27,10 +28,12 @@ class KANGRUCell(nn.Module):
         **kan_kwargs,
     ):
         super().__init__()
+        input_size = _require_int(input_size, "input_size")
+        hidden_size = _require_int(hidden_size, "hidden_size")
         if input_size < 1 or hidden_size < 1:
             raise ValueError(f"input_size and hidden_size must be >= 1, got ({input_size}, {hidden_size}).")
-        self.input_size = int(input_size)
-        self.hidden_size = int(hidden_size)
+        self.input_size = input_size
+        self.hidden_size = hidden_size
         cat_dim = input_size + hidden_size
         self.gate_zr = KANLinear(cat_dim, 2 * hidden_size, variant=variant, **kan_kwargs)
         self.cand_n = KANLinear(cat_dim, hidden_size, variant=variant, **kan_kwargs)
