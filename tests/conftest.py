@@ -10,6 +10,7 @@ _HAS_METAL = mx.metal.is_available()
 _METAL_UNAVAILABLE_MARKERS = (
     "[metal_kernel] No Metal back-end.",
     "Metal support not compiled on this platform",
+    "Metal GPU unavailable",
     "Metal not available",
 )
 
